@@ -164,11 +164,6 @@ don't assume this is permanent.
 **Impact:** without automated source registration, every `clickstack-*` skill run ends with
 a manual, easy-to-forget UI step before HyperDX Search actually shows anything.
 
-Dashboards and alerts do have a working REST API here (mirroring what
-`clickstack_save_dashboard`/`clickstack_save_alert` already do via MCP) — not needed for
-this project since the MCP tools already cover it, but noted for completeness. See
-`setup/data_source_registration.md` for the full investigation
-trail and `.claude/skills/clickstack-setup/README.md` for the corrected setup guidance.
 
 ## Schema Design Principles
 
