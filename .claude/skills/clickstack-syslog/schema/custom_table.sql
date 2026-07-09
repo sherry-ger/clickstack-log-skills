@@ -78,23 +78,33 @@ CREATE TABLE IF NOT EXISTS logs.syslog
     -- -------------------------------------------------------------------------
     -- Indexes
     -- -------------------------------------------------------------------------
-    INDEX idx_lower_body        lower(Body)       TYPE text(tokenizer = 'splitByNonAlpha') GRANULARITY 1,
+    -- No GRANULARITY on text() indexes: see clickstack-nginx/schema/custom_table.sql
+    -- for the full rationale (confirmed live, 2026-07-09).
+    INDEX idx_lower_body        lower(Body)       TYPE text(tokenizer = 'splitByNonAlpha'),
     -- Attribute key/value search — matches otel_logs' idx_log_attr_key / idx_log_attr_items.
-    INDEX idx_log_attr_key      mapKeys(LogAttributes) TYPE text(tokenizer = 'array') GRANULARITY 1,
-    INDEX idx_log_attr_items    LogAttributeItems TYPE text(tokenizer = 'array') GRANULARITY 1,
+    INDEX idx_log_attr_key      mapKeys(LogAttributes) TYPE text(tokenizer = 'array'),
+    INDEX idx_log_attr_items    LogAttributeItems TYPE text(tokenizer = 'array'),
     -- Free-text search on the parsed message — powers the Grafana reference's
     -- "Query" filter (message =~ / message // regex search).
-    INDEX idx_message           message           TYPE text(tokenizer = 'splitByNonAlpha') GRANULARITY 1,
-    INDEX idx_hostname          hostname          TYPE set(0) GRANULARITY 1,
-    INDEX idx_appname           appname           TYPE set(0) GRANULARITY 1,
-    INDEX idx_severity_code     severity_code     TYPE set(0) GRANULARITY 1
+    INDEX idx_message           message           TYPE text(tokenizer = 'splitByNonAlpha'),
+    -- Bounded set size, not set(0)/unlimited — see clickstack-nginx's file for
+    -- the rationale. hostname/appname cardinality is unbounded/unknown across
+    -- an arbitrary fleet, so 200 is a reasonable adjustable default; past a
+    -- few hundred distinct values, switch to bloom_filter per ClickHouse's own guidance.
+    INDEX idx_hostname          hostname          TYPE set(200) GRANULARITY 1,
+    INDEX idx_appname           appname           TYPE set(200) GRANULARITY 1,
+    -- severity_code is the real syslog 0-7 scale — exact bound, no headroom needed.
+    INDEX idx_severity_code     severity_code     TYPE set(8) GRANULARITY 1
 )
 ENGINE = MergeTree
 PARTITION BY toDate(Timestamp)
 -- ORDER BY chosen for the most common HyperDX query pattern (matches the
 -- reference dashboard's two dropdown filters): time range → service →
 -- hostname → appname → individual event lookup
-ORDER BY (toStartOfFiveMinutes(Timestamp), ServiceName, hostname, appname, Timestamp)
+--
+-- Trailing component correction (2026-07-09): negate(toUnixTimestamp64Nano(Timestamp)),
+-- not plain Timestamp — see clickstack-nginx's file for the full rationale.
+ORDER BY (toStartOfFiveMinutes(Timestamp), ServiceName, hostname, appname, negate(toUnixTimestamp64Nano(Timestamp)))
 -- TTL: drop entire partitions after 30 days (ttl_only_drop_parts avoids rewrites).
 -- Security-relevant syslog (SSH auth) may warrant longer retention than 30 days —
 -- adjust INTERVAL per your compliance requirements.

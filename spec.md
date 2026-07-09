@@ -201,10 +201,21 @@ This is a hard requirement, not a default that individual skills can opt out of.
 2026-07-08):
 - `ENGINE = MergeTree`
 - `PARTITION BY toDate(Timestamp)`
-- `ORDER BY (toStartOfFiveMinutes(Timestamp), ServiceName, <log-type-specific-key>, Timestamp)` —
+- `ORDER BY (toStartOfFiveMinutes(Timestamp), ServiceName, <log-type-specific-key>, negate(toUnixTimestamp64Nano(Timestamp)))` —
   the `<log-type-specific-key>` (e.g. `status`, `hostname`) is an intentional, documented extension
   beyond `otel_logs`' own `ORDER BY` (which has no such key, being a generic cross-log-type table);
   see `common/COMMON.md` §3 for the rationale.
+  **Trailing component correction (2026-07-09):** the trailing column is `negate(toUnixTimestamp64Nano(Timestamp))`,
+  not plain `Timestamp`. Ascending sort on a negated value is mathematically identical to descending
+  sort on the original — this physically stores rows most-recent-first within any single
+  `(bucket, ServiceName, <key>)` group, without needing ClickHouse's `Timestamp DESC` syntax (which
+  requires enabling `allow_experimental_reverse_key`, confirmed live as disabled by default and
+  flagged experimental by ClickHouse itself). `toUnixTimestamp64Nano` costs nothing extra vs.
+  `Milli`/plain-seconds variants (all return `Int64`, same 8 bytes) and never discards precision —
+  matches the column's own `DateTime64(9)` declaration. Does not help general "last N minutes across
+  everything" queries (`Timestamp` isn't a sort-key prefix either way); only benefits queries pinned
+  to one exact group wanting recency within it. See `prompt_plan.md` D5 for the full investigation,
+  including the `ALTER TABLE`-side restrictions this specific migration hit on already-existing tables.
 - `TTL toDateTime(Timestamp) + INTERVAL 30 DAY` (configurable)
 - `SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1, enable_block_number_column = 1, enable_block_offset_column = 1`
   — the last two are required for HyperDX's live-tail cursor to paginate stably across merges; every
@@ -234,15 +245,33 @@ against a HyperDX source and it auto-detects + query-accelerates through it):
 
 ### 5. Indexes
 
-Verified against ClickStack's own `otel_logs` schema (same source as §3):
+Verified against ClickStack's own `otel_logs` schema (same source as §3), with corrections from a
+2026-07-09 coworker schema review (each verified live against ClickHouse Cloud 26.2.1 before
+applying — see `prompt_plan.md` D5 for the full investigation):
+
 - Full-text on `Body`: `TYPE text(tokenizer = 'splitByNonAlpha')` — required on every table.
 - `mapKeys(LogAttributes)` and a `LogAttributeItems` (key=value) array, both
   `TYPE text(tokenizer = 'array')` — required on every table; `LogAttributeItems` is a
   zero-storage `ALIAS` column added alongside `LogAttributes`.
 - `TraceId`, `TYPE text(tokenizer = 'array')` — on tables that carry a `TraceId` column (optional
   per log type; no cost when empty).
+- **`GRANULARITY` is omitted on all `TYPE text(...)` indexes above** (was `GRANULARITY 1` in an
+  earlier draft). Confirmed live: text indexes map terms to row IDs, not granules, so a supplied
+  value is a no-op — ClickHouse stores a sentinel (`100000000`, visible via
+  `system.data_skipping_indices`) when omitted, confirming it's genuinely not applicable. Does
+  **not** apply to the index types below, which remain real granule-based structures.
 - Bloom filters on high-cardinality point-lookup columns: `TYPE bloom_filter(0.01) GRANULARITY 1`
-- Set indexes on low-cardinality columns: `TYPE set(0)`
+  — the `(0.01)` (1% false-positive rate) must be explicit; do not rely on `bloom_filter`'s
+  unstated default, which is documented inconsistently as `0.025` or `0.01` across ClickHouse
+  versions. `GRANULARITY` stays required here (bloom filters are genuinely granule-based).
+- Set indexes on low-cardinality columns: `TYPE set(N)`, with **`N` an explicit bound matching the
+  real max distinct values**, not `set(0)` (unlimited — ClickHouse's own docs flag this as "use
+  carefully, can be large"). E.g. `status` → `set(64)`, `country_code` → `set(256)` (ISO 3166-1 has
+  249 assigned codes), a syslog-style `severity_code` (0-7) → `set(8)` (exact). For columns whose
+  cardinality is genuinely unbounded/unknown (e.g. `hostname` across an unknown-size fleet), pick a
+  reasonable default (e.g. `set(200)`) and document it as adjustable; past "a few hundred distinct
+  values," switch to `bloom_filter` instead per ClickHouse's own guidance. `GRANULARITY` stays
+  required here (set indexes are granule-based).
 - MinMax on numeric range columns (duration, latency): `TYPE minmax GRANULARITY 1`
 
 ### 6. Common schema across log types — name for sharing, not per-skill isolation

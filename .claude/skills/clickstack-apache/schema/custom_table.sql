@@ -82,23 +82,29 @@ CREATE TABLE IF NOT EXISTS logs.apache_access
     -- -------------------------------------------------------------------------
     -- Indexes
     -- -------------------------------------------------------------------------
-    INDEX idx_lower_body        lower(Body)       TYPE text(tokenizer = 'splitByNonAlpha') GRANULARITY 1,
+    -- No GRANULARITY on text() indexes: see clickstack-nginx/schema/custom_table.sql
+    -- for the full rationale (confirmed live, 2026-07-09).
+    INDEX idx_lower_body        lower(Body)       TYPE text(tokenizer = 'splitByNonAlpha'),
     -- Attribute key/value search — matches otel_logs' idx_log_attr_key / idx_log_attr_items.
-    INDEX idx_log_attr_key      mapKeys(LogAttributes) TYPE text(tokenizer = 'array') GRANULARITY 1,
-    INDEX idx_log_attr_items    LogAttributeItems TYPE text(tokenizer = 'array') GRANULARITY 1,
+    INDEX idx_log_attr_key      mapKeys(LogAttributes) TYPE text(tokenizer = 'array'),
+    INDEX idx_log_attr_items    LogAttributeItems TYPE text(tokenizer = 'array'),
     -- Trace correlation lookup, matches otel_logs' idx_trace_id (no-op cost when TraceId is empty).
-    INDEX idx_trace_id          TraceId           TYPE text(tokenizer = 'array') GRANULARITY 1,
-    INDEX idx_request_uri       request_uri       TYPE text(tokenizer = 'splitByNonAlpha') GRANULARITY 1,
+    INDEX idx_trace_id          TraceId           TYPE text(tokenizer = 'array'),
+    INDEX idx_request_uri       request_uri       TYPE text(tokenizer = 'splitByNonAlpha'),
     INDEX idx_remote_addr       remote_addr       TYPE bloom_filter(0.01) GRANULARITY 1,
-    INDEX idx_status            status            TYPE set(0) GRANULARITY 1,
+    -- Bounded set size, not set(0)/unlimited — see clickstack-nginx's file for the rationale.
+    INDEX idx_status            status            TYPE set(64) GRANULARITY 1,
     INDEX idx_request_time_us   request_time_us   TYPE minmax GRANULARITY 1,
-    INDEX idx_country_code      country_code      TYPE set(0) GRANULARITY 1
+    INDEX idx_country_code      country_code      TYPE set(256) GRANULARITY 1
 )
 ENGINE = MergeTree
 PARTITION BY toDate(Timestamp)
 -- ORDER BY chosen for the most common HyperDX query pattern:
 --   time range → service → status code → individual event lookup
-ORDER BY (toStartOfFiveMinutes(Timestamp), ServiceName, status, Timestamp)
+--
+-- Trailing component correction (2026-07-09): negate(toUnixTimestamp64Nano(Timestamp)),
+-- not plain Timestamp — see clickstack-nginx's file for the full rationale.
+ORDER BY (toStartOfFiveMinutes(Timestamp), ServiceName, status, negate(toUnixTimestamp64Nano(Timestamp)))
 -- TTL: drop entire partitions after 30 days (ttl_only_drop_parts avoids rewrites).
 TTL toDateTime(Timestamp) + INTERVAL 30 DAY
 -- enable_block_number_column/enable_block_offset_column persist _block_number/_block_offset

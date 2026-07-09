@@ -69,28 +69,51 @@ CREATE TABLE IF NOT EXISTS logs.nginx_access
     -- Indexes
     -- -------------------------------------------------------------------------
     -- Full-text on raw log line — required by all ClickStack skills.
-    INDEX idx_lower_body        lower(Body)       TYPE text(tokenizer = 'splitByNonAlpha') GRANULARITY 1,
+    -- No GRANULARITY on text() indexes: confirmed live (2026-07-09) that ClickHouse
+    -- ignores it for this index type (maps terms to row IDs, not granules — an
+    -- explicit value is stored as a sentinel meaning "not applicable", verified via
+    -- system.data_skipping_indices). Omitted here instead of a misleading GRANULARITY 1.
+    INDEX idx_lower_body        lower(Body)       TYPE text(tokenizer = 'splitByNonAlpha'),
     -- Attribute key/value search — matches otel_logs' idx_log_attr_key / idx_log_attr_items.
-    INDEX idx_log_attr_key      mapKeys(LogAttributes) TYPE text(tokenizer = 'array') GRANULARITY 1,
-    INDEX idx_log_attr_items    LogAttributeItems TYPE text(tokenizer = 'array') GRANULARITY 1,
+    INDEX idx_log_attr_key      mapKeys(LogAttributes) TYPE text(tokenizer = 'array'),
+    INDEX idx_log_attr_items    LogAttributeItems TYPE text(tokenizer = 'array'),
     -- Trace correlation lookup, matches otel_logs' idx_trace_id (no-op cost when TraceId is empty).
-    INDEX idx_trace_id          TraceId           TYPE text(tokenizer = 'array') GRANULARITY 1,
+    INDEX idx_trace_id          TraceId           TYPE text(tokenizer = 'array'),
     -- Text search on request path (e.g. find all hits to /api/v1/%).
-    INDEX idx_request_uri       request_uri       TYPE text(tokenizer = 'splitByNonAlpha') GRANULARITY 1,
+    INDEX idx_request_uri       request_uri       TYPE text(tokenizer = 'splitByNonAlpha'),
     -- Point lookup by client IP — bloom filter avoids full scans for single IP queries.
     INDEX idx_remote_addr       remote_addr       TYPE bloom_filter(0.01) GRANULARITY 1,
-    -- Equality filter on status code (WHERE status = 500).
-    INDEX idx_status            status            TYPE set(0) GRANULARITY 1,
+    -- Equality filter on status code (WHERE status = 500). Bounded set size (not
+    -- set(0)/unlimited) per ClickHouse's own guidance: choose N to match the real
+    -- max distinct values per block. HTTP status codes realistically number well
+    -- under 100 in practice; 64 gives headroom without going unbounded.
+    INDEX idx_status            status            TYPE set(64) GRANULARITY 1,
     -- Range scan on latency (WHERE request_time > 1.0).
     INDEX idx_request_time      request_time      TYPE minmax GRANULARITY 1,
-    -- Equality filter on country (WHERE country_code = 'CN').
-    INDEX idx_country_code      country_code      TYPE set(0) GRANULARITY 1
+    -- Equality filter on country (WHERE country_code = 'CN'). ISO 3166-1 has 249
+    -- assigned codes; 256 is a clean bound with headroom, still well under the
+    -- "few hundred distinct values" threshold where bloom_filter would be preferred.
+    INDEX idx_country_code      country_code      TYPE set(256) GRANULARITY 1
 )
 ENGINE = MergeTree
 PARTITION BY toDate(Timestamp)
 -- ORDER BY chosen for the most common HyperDX query pattern:
 --   time range → service → status code → individual event lookup
-ORDER BY (toStartOfFiveMinutes(Timestamp), ServiceName, status, Timestamp)
+--
+-- Trailing component correction (2026-07-09): negate(toUnixTimestamp64Nano(Timestamp)),
+-- not plain Timestamp. Ascending sort on a negated value is mathematically identical
+-- to descending sort on the original — this physically stores rows most-recent-first
+-- within any single (bucket, ServiceName, status) group, without needing ClickHouse's
+-- `Timestamp DESC` syntax (which requires enabling allow_experimental_reverse_key,
+-- confirmed live as disabled by default and flagged experimental by ClickHouse itself).
+-- toUnixTimestamp64Nano costs nothing extra vs. Milli/plain-seconds variants (all
+-- return Int64, same 8 bytes) and never discards precision — matches this column's
+-- own DateTime64(9) declaration. Does not help general "last N minutes across
+-- everything" queries (Timestamp isn't a sort-key prefix either way); only benefits
+-- queries pinned to one exact group wanting recency within it. See prompt_plan.md D5
+-- for the full investigation, including the ALTER TABLE-side restrictions this exact
+-- migration hit on already-existing tables (had to drop+recreate rather than ALTER).
+ORDER BY (toStartOfFiveMinutes(Timestamp), ServiceName, status, negate(toUnixTimestamp64Nano(Timestamp)))
 -- TTL: drop entire partitions after 30 days (ttl_only_drop_parts avoids rewrites).
 -- To change: edit the INTERVAL value (e.g. INTERVAL 90 DAY).
 TTL toDateTime(Timestamp) + INTERVAL 30 DAY

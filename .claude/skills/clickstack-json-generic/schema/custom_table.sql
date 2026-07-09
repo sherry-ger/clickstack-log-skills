@@ -95,9 +95,11 @@ CREATE TABLE IF NOT EXISTS logs.json_generic
     -- -------------------------------------------------------------------------
     -- Indexes
     -- -------------------------------------------------------------------------
-    INDEX idx_lower_body        lower(Body)       TYPE text(tokenizer = 'splitByNonAlpha') GRANULARITY 1,
+    -- No GRANULARITY on text() indexes: see clickstack-nginx/schema/custom_table.sql
+    -- for the full rationale (confirmed live, 2026-07-09).
+    INDEX idx_lower_body        lower(Body)       TYPE text(tokenizer = 'splitByNonAlpha'),
     -- Trace correlation lookup, matches otel_logs' idx_trace_id (no-op cost when TraceId is empty).
-    INDEX idx_trace_id          TraceId           TYPE text(tokenizer = 'array') GRANULARITY 1,
+    INDEX idx_trace_id          TraceId           TYPE text(tokenizer = 'array'),
     -- Partial JSON-type equivalent of the Map-based idx_log_attr_key/
     -- idx_log_attr_items pair used by nginx/apache/syslog. JSONAllPaths skips
     -- granules that don't contain a queried path.
@@ -117,14 +119,20 @@ CREATE TABLE IF NOT EXISTS logs.json_generic
     -- GRANULARITY 1 — same "extend once you know your schema" pattern as
     -- this skill's dashboard/rollups. Re-check periodically; this is a
     -- version gap, not a permanent limitation.
-    INDEX idx_attrs_paths       JSONAllPaths(LogAttributes)  TYPE bloom_filter GRANULARITY 1
+    -- Explicit 1% false-positive rate — do not rely on bloom_filter's unstated
+    -- default, which is documented inconsistently as 0.025 or 0.01 across
+    -- ClickHouse versions. See clickstack-nginx's file for the rationale.
+    INDEX idx_attrs_paths       JSONAllPaths(LogAttributes)  TYPE bloom_filter(0.01) GRANULARITY 1
 )
 ENGINE = MergeTree
 PARTITION BY toDate(Timestamp)
 -- ORDER BY matches nginx/apache/syslog's pattern minus the domain-specific
 -- third key (status/severity_code/etc.) — there isn't one here since the
 -- schema is generic.
-ORDER BY (toStartOfFiveMinutes(Timestamp), ServiceName, Timestamp)
+--
+-- Trailing component correction (2026-07-09): negate(toUnixTimestamp64Nano(Timestamp)),
+-- not plain Timestamp — see clickstack-nginx's file for the full rationale.
+ORDER BY (toStartOfFiveMinutes(Timestamp), ServiceName, negate(toUnixTimestamp64Nano(Timestamp)))
 TTL toDateTime(Timestamp) + INTERVAL 30 DAY
 -- merge_max_dynamic_subcolumns_in_wide_part/..._compact_part (ClickHouse
 -- 25.8+): a gradual, no-rewrite safety net that re-caps dynamic-path count
