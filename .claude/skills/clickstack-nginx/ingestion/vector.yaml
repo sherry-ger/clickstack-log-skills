@@ -1,0 +1,363 @@
+# =============================================================================
+# vector.yaml — Nginx access log ingestion for ClickStack (Path B)
+# =============================================================================
+#
+# Install Vector:
+#   curl --proto '=https' --tlsv1.2 -sSf https://sh.vector.dev | bash
+#
+# Run:
+#   vector --config .claude/skills/clickstack-nginx/ingestion/vector.yaml
+#
+# Test against sample data (reads from beginning, exits when file exhausted):
+#   NGINX_LOG_PATH=.claude/skills/clickstack-nginx/test/sample_access.log \
+#   vector --config .claude/skills/clickstack-nginx/ingestion/vector.yaml
+#
+# Required environment variables:
+#   CLICKHOUSE_HOST      e.g. abc123.us-east-1.aws.clickhouse.cloud
+#   CLICKHOUSE_USER      e.g. default
+#   CLICKHOUSE_PASSWORD  your ClickHouse Cloud password
+#
+# Optional environment variables:
+#   NGINX_LOG_PATH       default: /var/log/nginx/access.log
+#   NGINX_SERVICE_NAME   default: nginx  (ServiceName column in HyperDX)
+#   NGINX_SERVICE_HOST   default: ""     (http_host when Host header not in log)
+#
+# Log format handled: nginx combined (default)
+#   $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent
+#   "$http_referer" "$http_user_agent"
+#
+# For extended format with $request_time and $upstream_response_time, see the
+# comments in the transform below.
+#
+# For nginx JSON log format, see the commented variant at the bottom of this file.
+# =============================================================================
+
+data_dir: "/var/lib/vector"
+
+# Expose Vector's internal metrics (including nginx_parse_errors_total) on
+# http://127.0.0.1:8686/metrics in Prometheus format. Scrape with Prometheus
+# or use `vector top` to watch live.
+api:
+  enabled: true
+  address: "127.0.0.1:8686"
+
+# -----------------------------------------------------------------------------
+# SOURCE: tail nginx combined access log
+# -----------------------------------------------------------------------------
+sources:
+  nginx_logs:
+    type: file
+    include:
+      - "${NGINX_LOG_PATH:-/var/log/nginx/access.log}"
+    read_from: "beginning"
+    # Persist read position across Vector restarts so no lines are re-ingested.
+    fingerprint:
+      strategy: "checksum"
+
+# -----------------------------------------------------------------------------
+# TRANSFORM: parse, remap, derive severity
+# -----------------------------------------------------------------------------
+transforms:
+  parse:
+    type: remap
+    inputs: ["nginx_logs"]
+    # drop_on_abort: false routes failed events to parse.dropped instead of
+    # silently discarding them. The dead_letter_format transform below catches
+    # parse.dropped and writes to logs.nginx_access_dead_letter in ClickHouse.
+    drop_on_abort: false
+    source: |
+      # 1. Preserve the original log line BEFORE any modification.
+      #    Body is required by every ClickStack skill — it is full-text indexed
+      #    via idx_lower_body and used for log search in HyperDX.
+      #    Set this FIRST so it is available on the dropped event if we abort.
+      .Body = string!(.message)
+
+      # 2. Parse nginx combined log format.
+      #    On failure: log a warning and abort — the event goes to parse.dropped
+      #    (not the void) and lands in the dead letter table for investigation.
+      parsed, err = parse_nginx_log(.message, "combined")
+      if err != null {
+        log("nginx parse error: " + string!(err), level: "warn")
+        abort
+      }
+      . |= parsed
+
+      # 3. Map VRL field names → schema column names.
+      #    parse_nginx_log returns: host, user, method, path, protocol,
+      #    status (int), size (int), referer, agent, timestamp.
+      .remote_addr      = del(.host)         # dotted-decimal string; ClickHouse coerces to IPv4
+      .remote_user      = del(.user) ?? ""
+      .request_method   = del(.method) ?? ""
+      .request_uri      = del(.path) ?? ""
+      .http_version     = del(.protocol) ?? ""
+      .body_bytes_sent  = del(.size) ?? 0
+      .http_referer     = del(.referer) ?? ""
+      .http_user_agent  = del(.agent) ?? ""
+      .Timestamp        = del(.timestamp)    # Vector timestamp type; serialized as ISO 8601
+
+      # 4. Fields not present in combined format — default to 0.
+      #
+      #    EXTENDED FORMAT: if your nginx log_format includes $request_time, change to:
+      #      .request_time = to_float(.request_time) ?? 0.0
+      #    and add `request_time $request_time` to your nginx log_format directive.
+      #
+      #    Similarly for upstream_response_time ($upstream_response_time):
+      #      .upstream_response_time = to_float(.upstream_response_time) ?? 0.0
+      .request_time           = 0.0
+      .upstream_response_time = 0.0
+
+      # 5. http_host: the virtual host serving the request.
+      #    Combined format doesn't include the Host header. Options:
+      #      a) Set a static value via NGINX_SERVICE_HOST env var (single-vhost deployments).
+      #      b) Add $host to your log_format and parse it here.
+      #      c) Leave empty — HyperDX will group all traffic under a blank host.
+      .http_host = "${NGINX_SERVICE_HOST:-}"
+
+      # 6. Service identity — shown in HyperDX service grouping.
+      .ServiceName = "${NGINX_SERVICE_NAME:-nginx}"
+
+      # 7. Severity derived from HTTP status code.
+      #    Aligns with OTel severity numbers (see common/COMMON.md §4).
+      .SeverityText   = if .status >= 500 { "ERROR" }
+        else if .status >= 400 { "WARN" }
+        else { "INFO" }
+      .SeverityNumber = if .status >= 500 { 17 }
+        else if .status >= 400 { 13 }
+        else { 9 }
+
+      # 8. Trace context — empty defaults.
+      #    Populate if nginx emits $opentelemetry_trace_id / $opentelemetry_span_id
+      #    via the nginx OpenTelemetry module.
+      .TraceId    = ""
+      .SpanId     = ""
+      .TraceFlags = 0
+
+      # 9. Overflow attributes map — add any extra parsed fields here if needed.
+      .LogAttributes = {}
+
+      # 10. Remove Vector-internal fields not in the ClickHouse schema.
+      #     skip_unknown_fields=true on the sink would also discard these,
+      #     but explicit deletion keeps the event payload small.
+      del(.message)
+      del(.source_type)
+      del(.file)
+
+# -----------------------------------------------------------------------------
+# TRANSFORM (optional): GeoIP enrichment — ingest-time IP → country/city/lat/lon
+# -----------------------------------------------------------------------------
+# Uncomment this block to enable GeoIP enrichment. Requires a MaxMind .mmdb file:
+#   GeoLite2 (free):  https://dev.maxmind.com/geoip/geolite2-free-geolocation-data
+#   GeoIP2 (enterprise): use your existing .mmdb — same format, no config change.
+#
+# Set env var: GEOIP_DB_PATH=/path/to/GeoLite2-City.mmdb
+#              (or /path/to/GeoIP2-City.mmdb for commercial)
+#
+# When enabled:
+#   1. Uncomment geoip_enrich and geoip_flatten below.
+#   2. Change the clickhouse_cloud sink inputs from ["parse"] to ["geoip_flatten"].
+#   3. Ensure country_code/country_name/city_name/latitude/longitude columns exist
+#      in logs.nginx_access (they are in custom_table.sql by default).
+#
+# Why ingest-time vs query-time (ClickHouse dictionary):
+#   Ingest-time: zero query cost, works with any .mmdb, no ClickHouse maintenance.
+#   Query-time:  enriches historical data after the fact (see common/enrichment/geoip.sql).
+# -----------------------------------------------------------------------------
+#
+# geoip_enrich:
+#   type: geoip
+#   inputs: ["parse"]
+#   database: "${GEOIP_DB_PATH}"   # path to GeoLite2-City.mmdb or GeoIP2-City.mmdb
+#   source: "remote_addr"          # field containing the IPv4 address string
+#   target: "geoip"                # output fields land under .geoip.*
+#
+# # Flatten .geoip.* into top-level schema column names and drop the nested object.
+# geoip_flatten:
+#   type: remap
+#   inputs: ["geoip_enrich"]
+#   source: |
+#     .country_code = string(.geoip.country_code) ?? ""
+#     .country_name = string(.geoip.country_name) ?? ""
+#     .city_name    = string(.geoip.city_name) ?? ""
+#     .latitude     = to_float(.geoip.latitude) ?? 0.0
+#     .longitude    = to_float(.geoip.longitude) ?? 0.0
+#     del(.geoip)
+
+# -----------------------------------------------------------------------------
+# TRANSFORM: dead letter cleanup
+# Catches events that aborted in parse (parse failures, malformed lines).
+# Produces a clean JSON object {timestamp, body} for the dead letter log file.
+# Timestamp uses ingestion time — the original could not be parsed.
+# -----------------------------------------------------------------------------
+  dead_letter_format:
+    type: remap
+    inputs: ["parse.dropped"]
+    source: |
+      body = string(.Body) ?? string!(.message)
+      . = { "timestamp": now(), "body": body }
+
+# -----------------------------------------------------------------------------
+# TRANSFORM: parse error counter
+# Converts each dropped event into a named Prometheus counter metric.
+# Metric: clickstack_nginx_parse_errors_total
+# Scraped from http://127.0.0.1:8686/metrics — alert on non-zero rate.
+# Uses log_to_metric; the `field` value is counted per occurrence.
+# -----------------------------------------------------------------------------
+  parse_error_counter:
+    type: log_to_metric
+    inputs: ["parse.dropped"]
+    metrics:
+      - type: counter
+        field: body
+        name: nginx_parse_errors_total
+        namespace: clickstack
+
+# -----------------------------------------------------------------------------
+# SINK: ClickHouse Cloud — successful events
+# -----------------------------------------------------------------------------
+sinks:
+  clickhouse_cloud:
+    type: clickhouse
+    inputs: ["parse"]   # change to ["geoip_flatten"] when GeoIP enrichment is enabled
+    endpoint: "https://${CLICKHOUSE_HOST}:8443"
+    database: "logs"
+    table: "nginx_access"
+    skip_unknown_fields: true     # silently drops any field not in the schema
+    date_time_best_effort: true   # handles ISO 8601 and other timestamp formats
+    compression: "gzip"
+
+    auth:
+      strategy: "basic"
+      user: "${CLICKHOUSE_USER}"
+      password: "${CLICKHOUSE_PASSWORD}"
+
+    # Flush when 10 MB or 5 seconds elapsed, whichever comes first.
+    batch:
+      max_bytes: 10485760   # 10 MB
+      timeout_secs: 5
+
+    # Disk buffer survives Vector restarts without data loss.
+    # Increase max_size for high-lag scenarios (upstream outage, backpressure).
+    buffer:
+      type: "disk"
+      max_size: 1073741824  # 1 GB
+      when_full: "block"    # back-pressure the source; never drop events
+
+    request:
+      concurrency: "adaptive"
+
+  # ---------------------------------------------------------------------------
+  # SINK: dead letter file — parse failures
+  # Writes one JSON object per line: {"timestamp":..., "body":"<raw line>"}.
+  # File I/O is orders of magnitude faster than an HTTP round-trip to ClickHouse,
+  # so a parse-failure burst never creates back-pressure on the main sink.
+  #
+  # Rotate/inspect with standard tools:
+  #   tail -f /var/log/vector/nginx_dead_letter_2026-06-23.log
+  #   jq '.body' /var/log/vector/nginx_dead_letter_2026-06-23.log | head -20
+  #
+  # To re-ingest into ClickHouse after fixing the parser:
+  #   NGINX_LOG_PATH=/var/log/vector/nginx_dead_letter_2026-06-23.log \
+  #   vector --config .../vector_reingest.yaml   (use a remap that reads .body)
+  # ---------------------------------------------------------------------------
+  dead_letter_file:
+    type: file
+    inputs: ["dead_letter_format"]
+    path: "/var/log/vector/nginx_dead_letter_%Y-%m-%d.log"
+    encoding:
+      codec: json
+
+
+# =============================================================================
+# JSON FORMAT VARIANT (commented out)
+# =============================================================================
+# Use this transform instead of the combined-format transform above when nginx
+# emits JSON access logs. Two sub-cases depending on your log_format.
+#
+# WHY NOT REGEX for splitting the `request` field:
+#   At TB/day ingest volumes, regex is measurably expensive per event.
+#   Sub-case A eliminates the problem entirely (recommended).
+#   Sub-case B uses string splitting (linear scan, ~5-10x faster than regex).
+#   Full-text search on Body already handles "find me all POST requests" for
+#   log browsing — but Body search cannot GROUP BY method for dashboard tiles.
+#   Typed columns are required for any aggregation.
+#
+# -----------------------------------------------------------------------------
+# Sub-case A — You control the nginx config (RECOMMENDED)
+# -----------------------------------------------------------------------------
+# Set this log_format in nginx.conf:
+#
+#   log_format json_access escape=json '{'
+#     '"time":"$time_iso8601",'
+#     '"remote_addr":"$remote_addr",'
+#     '"remote_user":"$remote_user",'
+#     '"method":"$request_method",'        # <-- separate field, no splitting needed
+#     '"uri":"$uri",'
+#     '"version":"$server_protocol",'
+#     '"status":$status,'
+#     '"bytes":$body_bytes_sent,'
+#     '"referer":"$http_referer",'
+#     '"user_agent":"$http_user_agent",'
+#     '"request_time":$request_time,'
+#     '"upstream_time":"$upstream_response_time",'
+#     '"host":"$host"'
+#   '}';
+#
+# transforms:
+#   parse_json:
+#     type: remap
+#     inputs: ["nginx_logs"]
+#     source: |
+#       .Body = string!(.message)
+#       parsed = parse_json!(.message)
+#       .remote_addr            = parsed.remote_addr ?? ""
+#       .remote_user            = parsed.remote_user ?? ""
+#       .request_method         = parsed.method ?? ""        # direct — no splitting
+#       .request_uri            = parsed.uri ?? ""
+#       .http_version           = parsed.version ?? ""
+#       .status                 = to_int(parsed.status) ?? 0
+#       .body_bytes_sent        = to_int(parsed.bytes) ?? 0
+#       .http_referer           = parsed.referer ?? ""
+#       .http_user_agent        = parsed.user_agent ?? ""
+#       .request_time           = to_float(parsed.request_time) ?? 0.0
+#       .upstream_response_time = to_float(parsed.upstream_time) ?? 0.0
+#       .http_host              = parsed.host ?? ""
+#       .Timestamp              = parse_timestamp!(parsed.time, "%Y-%m-%dT%H:%M:%S%z")
+#       .ServiceName    = "${NGINX_SERVICE_NAME:-nginx}"
+#       .SeverityText   = if .status >= 500 { "ERROR" } else if .status >= 400 { "WARN" } else { "INFO" }
+#       .SeverityNumber = if .status >= 500 { 17 } else if .status >= 400 { 13 } else { 9 }
+#       .TraceId = ""; .SpanId = ""; .TraceFlags = 0; .LogAttributes = {}
+#       del(.message); del(.source_type); del(.file)
+#
+# -----------------------------------------------------------------------------
+# Sub-case B — Stuck with existing `request` field ("GET /path HTTP/1.1")
+# -----------------------------------------------------------------------------
+# Use string split instead of regex. One linear scan per event, no regex engine.
+# ~5-10x faster than a capture-group regex at high ingest volume.
+#
+# transforms:
+#   parse_json:
+#     type: remap
+#     inputs: ["nginx_logs"]
+#     source: |
+#       .Body = string!(.message)
+#       parsed = parse_json!(.message)
+#       # Split "GET /path HTTP/1.1" into parts[0], parts[1], parts[2]
+#       parts = split(parsed.request ?? "", " ")
+#       .request_method  = get(parts, [0]) ?? ""
+#       .request_uri     = get(parts, [1]) ?? ""
+#       .http_version    = get(parts, [2]) ?? ""
+#       .remote_addr     = parsed.remote_ip ?? ""
+#       .remote_user     = parsed.remote_user ?? ""
+#       .status          = to_int(parsed.response) ?? 0
+#       .body_bytes_sent = to_int(parsed.bytes) ?? 0
+#       .http_referer    = parsed.referrer ?? ""
+#       .http_user_agent = parsed.agent ?? ""
+#       .request_time    = 0.0   # not in this format; add if your format includes it
+#       .upstream_response_time = 0.0
+#       .http_host       = "${NGINX_SERVICE_HOST:-}"
+#       .Timestamp       = parse_timestamp!(parsed.time, "%d/%b/%Y:%H:%M:%S %z")
+#       .ServiceName    = "${NGINX_SERVICE_NAME:-nginx}"
+#       .SeverityText   = if .status >= 500 { "ERROR" } else if .status >= 400 { "WARN" } else { "INFO" }
+#       .SeverityNumber = if .status >= 500 { 17 } else if .status >= 400 { 13 } else { 9 }
+#       .TraceId = ""; .SpanId = ""; .TraceFlags = 0; .LogAttributes = {}
+#       del(.message); del(.source_type); del(.file)

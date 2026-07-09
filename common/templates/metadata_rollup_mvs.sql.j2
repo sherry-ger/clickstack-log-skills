@@ -1,0 +1,92 @@
+{#
+  metadata_rollup_mvs.sql.j2
+  ───────────────────────────────────────────────────────────────────────────────
+  Purpose:
+    Generates the two HyperDX autocomplete materialized views for any Path B
+    source table. These MVs power the attribute key/value suggestion UI in
+    ClickStack — without them, field names and values won't appear in autocomplete.
+
+  Parameters:
+    database            (str)  e.g. "logs"
+    source_table        (str)  e.g. "nginx_access"
+    timestamp_column    (str)  e.g. "Timestamp"
+    attribute_map_cols  (list) e.g. ["LogAttributes"]
+                               Pass all Map columns you want indexed for autocomplete.
+
+  Usage (Jinja2):
+    from jinja2 import Template
+    sql = Template(open("metadata_rollup_mvs.sql.j2").read()).render(
+        database="logs",
+        source_table="nginx_access",
+        timestamp_column="Timestamp",
+        attribute_map_cols=["LogAttributes"],
+    )
+
+  Produces two objects:
+    {database}.{source_table}_kv_rollup_15m   — key+value frequencies per 15-min bucket
+    {database}.{source_table}_key_rollup_15m  — key-level counts per 15-min bucket
+  ───────────────────────────────────────────────────────────────────────────────
+#}
+
+-- =============================================================================
+-- Target table: {{ database }}.{{ source_table }}_kv_rollup_15m
+-- Stores key+value co-occurrence counts in 15-minute buckets.
+-- Powers attribute VALUE autocomplete in HyperDX ("show me values for key X").
+-- =============================================================================
+CREATE TABLE IF NOT EXISTS {{ database }}.{{ source_table }}_kv_rollup_15m
+(
+    Timestamp     DateTime                        CODEC(Delta(4), ZSTD(1)),
+    attr_key      LowCardinality(String)           CODEC(ZSTD(1)),
+    attr_value    String                           CODEC(ZSTD(1)),
+    count         UInt64                           CODEC(Delta(8), ZSTD(1))
+)
+ENGINE = SummingMergeTree(count)
+PARTITION BY toDate(Timestamp)
+ORDER BY (Timestamp, attr_key, attr_value)
+TTL toDateTime(Timestamp) + INTERVAL 7 DAY   -- keep autocomplete data 7 days (shorter than raw logs)
+SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
+
+-- MV that feeds {{ source_table }}_kv_rollup_15m
+{% for map_col in attribute_map_cols %}
+CREATE MATERIALIZED VIEW IF NOT EXISTS {{ database }}.{{ source_table }}_kv_rollup_15m_mv_{{ loop.index }}
+TO {{ database }}.{{ source_table }}_kv_rollup_15m
+AS
+SELECT
+    toStartOfFifteenMinutes({{ timestamp_column }}) AS Timestamp,
+    arrayJoin(mapKeys({{ map_col }}))               AS attr_key,
+    {{ map_col }}[attr_key]                          AS attr_value,
+    count()                                          AS count
+FROM {{ database }}.{{ source_table }}
+GROUP BY Timestamp, attr_key, attr_value;
+{% endfor %}
+
+
+-- =============================================================================
+-- Target table: {{ database }}.{{ source_table }}_key_rollup_15m
+-- Stores key-level event counts in 15-minute buckets.
+-- Powers attribute KEY autocomplete in HyperDX ("which fields exist?").
+-- =============================================================================
+CREATE TABLE IF NOT EXISTS {{ database }}.{{ source_table }}_key_rollup_15m
+(
+    Timestamp     DateTime                        CODEC(Delta(4), ZSTD(1)),
+    attr_key      LowCardinality(String)           CODEC(ZSTD(1)),
+    count         UInt64                           CODEC(Delta(8), ZSTD(1))
+)
+ENGINE = SummingMergeTree(count)
+PARTITION BY toDate(Timestamp)
+ORDER BY (Timestamp, attr_key)
+TTL toDateTime(Timestamp) + INTERVAL 7 DAY
+SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
+
+-- MV that feeds {{ source_table }}_key_rollup_15m
+{% for map_col in attribute_map_cols %}
+CREATE MATERIALIZED VIEW IF NOT EXISTS {{ database }}.{{ source_table }}_key_rollup_15m_mv_{{ loop.index }}
+TO {{ database }}.{{ source_table }}_key_rollup_15m
+AS
+SELECT
+    toStartOfFifteenMinutes({{ timestamp_column }}) AS Timestamp,
+    arrayJoin(mapKeys({{ map_col }}))               AS attr_key,
+    count()                                          AS count
+FROM {{ database }}.{{ source_table }}
+GROUP BY Timestamp, attr_key;
+{% endfor %}

@@ -1,0 +1,51 @@
+{
+  "_final": true,
+  "_note": "FINALIZED against the real clickstack_save_alert schema (Task D1, 2026-07-08). Both alerts created live, state OK, wired to the same Slack webhook destination used by clickstack-nginx (webhookId 6a4d9cf46aea0c59da03fcb2) — see spec.md Known Gaps §8: no MCP/REST endpoint exists to create webhooks, only to list them.",
+
+  "alerts": [
+    {
+      "id": "6a4ec814b3505fbc1da35795",
+      "name": "Apache — High 5xx Error Rate",
+      "_tile": "Error Rate % (5xx) — tileId 6a4ec7216d6d0c3f88309b6c in mcp/dashboard.json",
+      "_description": "Fires when more than 5% of all apache requests return 5xx status in any 5-minute window. Same threshold rationale as clickstack-nginx's equivalent alert.",
+      "source": "tile",
+      "dashboardId": "6a4ec7216d6d0c3f88309b7e",
+      "tileId": "6a4ec7216d6d0c3f88309b6c",
+      "threshold": 5,
+      "thresholdType": "above",
+      "interval": "5m",
+      "channel": {
+        "type": "webhook",
+        "webhookId": "6a4d9cf46aea0c59da03fcb2"
+      },
+      "message": "Apache 5xx error rate exceeded 5% in the last 5 minutes. Check tile 'Top 20 URLs by 5xx Errors' and 'Recent Error Logs' for root cause."
+    },
+
+    {
+      "id": "6a4ec831bda5f7af57f4a5e2",
+      "name": "Apache — High P95 Latency",
+      "_tile": "P95 Latency — tileId 6a4ec7216d6d0c3f88309b6d in mcp/dashboard.json",
+      "_dependency": "Requires %D in your Apache LogFormat. Value is null for combined-format-only deployments — alert will never fire until request_time_us is populated.",
+      "_description": "Fires when the 95th-percentile request latency exceeds 2000ms in any 5-minute window. Adjust threshold based on your SLO.",
+      "source": "tile",
+      "dashboardId": "6a4ec7216d6d0c3f88309b7e",
+      "tileId": "6a4ec7216d6d0c3f88309b6d",
+      "threshold": 2000,
+      "thresholdType": "above",
+      "interval": "5m",
+      "channel": {
+        "type": "webhook",
+        "webhookId": "6a4d9cf46aea0c59da03fcb2"
+      },
+      "message": "Apache P95 latency exceeded 2000ms in the last 5 minutes. Check 'Top 20 Requested URLs' for slow endpoints."
+    },
+
+    {
+      "id": "alert_dead_letter",
+      "name": "Apache — Parse Failures",
+      "_note": "Not implementable via clickstack_save_alert — dead letter is a local file, not a ClickHouse table. Same limitation as clickstack-nginx's equivalent.",
+      "_implementation": "Monitor via: (a) Vector metrics endpoint clickstack_apache_parse_errors_total at :8687/metrics, or (b) a Prometheus alert on that counter.",
+      "_prometheus_rule": "alert: ApacheParseFailures\n  expr: increase(clickstack_apache_parse_errors_total[5m]) > 0\n  for: 1m\n  annotations:\n    summary: Apache log parse failures detected — log format may have changed."
+    }
+  ]
+}

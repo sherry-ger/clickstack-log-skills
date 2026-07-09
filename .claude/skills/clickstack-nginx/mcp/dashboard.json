@@ -1,0 +1,224 @@
+{
+  "_final": true,
+  "_note": "FINALIZED against the real clickstack_save_dashboard schema (Task C2, 2026-07-08). Created live as dashboard id 6a4d9f0d4357920257f6ec1c ('Nginx Overview'), all 20 tiles verified with clickstack_query_tile (empty data OK — no rows ingested yet, see Task C3). Migrated 2026-07-08 to ClickStack's verified MV registration convention (rollup tables now Timestamp/count/AggregatingMergeTree instead of time_bucket/requests/SummingMergeTree) — 11 of the 20 tiles were updated to match; see common/COMMON.md §9.",
+  "_hyperdx_limitations": [
+    "logs.nginx_access and its rollup tables are NOT registered ClickStack sources (see setup/data_source_registration.md), so every tile is a raw-SQL tile (config.configType: \"sql\") using connectionId, not a builder tile bound to sourceId. This also means $__filters/$__sourceTable macros and dashboard-level filter dropdowns are unavailable for this dashboard (they require sourceId).",
+    "Real displayType enum for SQL tiles is only line | stacked_bar | table | number | pie — no 'search', 'bar', or 'stacked_area'. 'Requests / min by Status Category' uses stacked_bar (was stacked_area in the draft); 'Status Code Distribution' and 'Recent Error Logs' use table (were 'bar' and 'search' in the draft, respectively) since a dynamic status/log-row breakdown can't be expressed as a fixed-series chart or an unregistered-source search tile.",
+    "No geomap tile — Top Countries uses a table instead. Requires GeoIP enrichment via Vector geoip transform (see ingestion/vector.yaml). Shows empty without it.",
+    "No multi-value stat — KPI section uses 7 individual number tiles instead of one grouped stat.",
+    "P95 Latency tile requires extended nginx log format with $request_time — shows null for combined-format-only deployments.",
+    "No drilldown links between tiles (onClick is supported by the real schema for table tiles but not used here to keep scope to what the draft specified)."
+  ],
+  "_fixes_from_draft": [
+    "Total Requests: was `count() FROM nginx_requests_per_min` (counts grouped rows, not actual requests) — fixed to `sum(count)`.",
+    "Total Bytes Sent: was `formatReadableSize(...)` returning a pre-formatted string — switched to a raw numeric sum with numberFormat.output=\"byte\" so the value stays sortable/numeric.",
+    "All tiles: replaced hardcoded `now() - INTERVAL X HOUR/MINUTE` with $__timeFilter / $__timeFilter_ms / $__timeInterval macros so tiles follow the dashboard's time-range picker — the live clickstack_save_dashboard response explicitly flagged every hardcoded-window tile as a warning on the first save attempt.",
+    "Avg Requests / min: switched from a fixed 5-minute rate to a true picker-range average using the {startDateMilliseconds}/{endDateMilliseconds} SQL parameters, since 'current rate' no longer makes sense once the window is dynamic."
+  ],
+  "_mv_migration_2026_07_08": [
+    "Rollup tables migrated from time_bucket/requests/errors/SummingMergeTree to Timestamp/count/AggregatingMergeTree per ClickStack's verified MV registration convention (common/COMMON.md §9). 11 tiles updated: the 4 KPI numbers reading nginx_requests_per_min/nginx_latency_per_min, 'Requests / min by Status Category', 'Status Code Distribution', '5xx/4xx Errors / min', 'Top 20 Requested URLs'/'Top 20 URLs by 5xx Errors' (nginx_top_urls_per_hour), and 'Requests by Host'.",
+    "P95 Latency now reads quantile_0_95__request_time (AggregateFunction state) via quantileMerge — was p95_state before.",
+    "9 tiles unaffected (query logs.nginx_access directly, not a rollup): Unique Visitors, Total Bytes Sent, Bot Traffic %, Bytes Sent over Time, Top 20 Client IPs, Top 10 User Agents, Top 10 Referers, Top Countries, Recent Error Logs.",
+    "None of these rollups are actually registered with HyperDX yet (that's a manual UI step, Beta feature) — this migration only makes them eligible for registration later; the dashboard works identically either way via direct SQL."
+  ],
+
+  "id": "6a4d9f0d4357920257f6ec1c",
+  "name": "Nginx Overview",
+  "tags": ["nginx"],
+  "tiles": [
+    {
+      "id": "6a4da01da9593089208e2a41", "x": 0, "y": 0, "w": 3, "h": 3,
+      "name": "Total Requests",
+      "config": {
+        "configType": "sql", "displayType": "number",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT sum(count) AS value FROM logs.nginx_requests_per_min WHERE $__timeFilter(Timestamp)",
+        "numberFormat": { "output": "number", "thousandSeparated": true }
+      }
+    },
+    {
+      "id": "6a4da01da9593089208e2a42", "x": 3, "y": 0, "w": 3, "h": 3,
+      "name": "Avg Requests / min",
+      "config": {
+        "configType": "sql", "displayType": "number",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT round(sum(count) / (({endDateMilliseconds:Int64} - {startDateMilliseconds:Int64}) / 60000.0), 1) AS value FROM logs.nginx_requests_per_min WHERE $__timeFilter(Timestamp)"
+      }
+    },
+    {
+      "id": "6a4da01da9593089208e2a43", "x": 6, "y": 0, "w": 3, "h": 3,
+      "name": "Error Rate % (5xx)",
+      "_alert": "alert_error_rate in mcp/alerts.json",
+      "config": {
+        "configType": "sql", "displayType": "number",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT round(sumIf(count, status >= 500) / sum(count) * 100, 2) AS value FROM logs.nginx_requests_per_min WHERE $__timeFilter(Timestamp)",
+        "numberFormat": { "output": "number", "unit": " %" }
+      }
+    },
+    {
+      "id": "6a4da01da9593089208e2a44", "x": 9, "y": 0, "w": 3, "h": 3,
+      "name": "P95 Latency",
+      "_alert": "alert_p95_latency in mcp/alerts.json",
+      "_dependency": "Requires extended nginx log format with $request_time. Shows null for combined-format-only deployments.",
+      "config": {
+        "configType": "sql", "displayType": "number",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT round(quantileMerge(0.95)(quantile_0_95__request_time) * 1000, 1) AS value FROM logs.nginx_latency_per_min WHERE $__timeFilter(Timestamp)",
+        "numberFormat": { "output": "duration", "factor": 0.001 }
+      }
+    },
+    {
+      "id": "6a4da01da9593089208e2a45", "x": 12, "y": 0, "w": 3, "h": 3,
+      "name": "Unique Visitors",
+      "config": {
+        "configType": "sql", "displayType": "number",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT uniq(remote_addr) AS value FROM logs.nginx_access WHERE $__timeFilter_ms(Timestamp)",
+        "numberFormat": { "output": "number", "thousandSeparated": true }
+      }
+    },
+    {
+      "id": "6a4da01da9593089208e2a46", "x": 15, "y": 0, "w": 3, "h": 3,
+      "name": "Total Bytes Sent",
+      "config": {
+        "configType": "sql", "displayType": "number",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT sum(body_bytes_sent) AS value FROM logs.nginx_access WHERE $__timeFilter_ms(Timestamp)",
+        "numberFormat": { "output": "byte" }
+      }
+    },
+    {
+      "id": "6a4da01da9593089208e2a47", "x": 18, "y": 0, "w": 3, "h": 3,
+      "name": "Bot Traffic %",
+      "config": {
+        "configType": "sql", "displayType": "number",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT round(countIf(match(http_user_agent, '(?i)bot|crawler|spider|scan')) / count() * 100, 1) AS value FROM logs.nginx_access WHERE $__timeFilter_ms(Timestamp)",
+        "numberFormat": { "output": "number", "unit": " %" }
+      }
+    },
+    {
+      "id": "6a4da01da9593089208e2a48", "x": 0, "y": 3, "w": 24, "h": 5,
+      "name": "Requests / min by Status Category",
+      "config": {
+        "configType": "sql", "displayType": "stacked_bar",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT $__timeInterval(Timestamp) AS ts, sumIf(count, status < 300) AS s2xx, sumIf(count, status >= 300 AND status < 400) AS s3xx, sumIf(count, status >= 400 AND status < 500) AS s4xx, sumIf(count, status >= 500) AS s5xx FROM logs.nginx_requests_per_min WHERE $__timeFilter(Timestamp) GROUP BY ts ORDER BY ts LIMIT 1000",
+        "fillNulls": true
+      }
+    },
+    {
+      "id": "6a4da01da9593089208e2a49", "x": 0, "y": 8, "w": 12, "h": 5,
+      "name": "Status Code Distribution",
+      "config": {
+        "configType": "sql", "displayType": "table",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT status, sum(count) AS requests FROM logs.nginx_requests_per_min WHERE $__timeFilter(Timestamp) GROUP BY status ORDER BY status LIMIT 100"
+      }
+    },
+    {
+      "id": "6a4da01da9593089208e2a4a", "x": 12, "y": 8, "w": 12, "h": 5,
+      "name": "Bytes Sent over Time",
+      "config": {
+        "configType": "sql", "displayType": "line",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT $__timeInterval(Timestamp) AS ts, sum(body_bytes_sent) AS bytes FROM logs.nginx_access WHERE $__timeFilter_ms(Timestamp) GROUP BY ts ORDER BY ts LIMIT 1000",
+        "fillNulls": true
+      }
+    },
+    {
+      "id": "6a4da01da9593089208e2a4b", "x": 0, "y": 13, "w": 12, "h": 5,
+      "name": "5xx Errors / min",
+      "config": {
+        "configType": "sql", "displayType": "line",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT $__timeInterval(Timestamp) AS ts, sum(count) AS errors FROM logs.nginx_errors_per_min WHERE $__timeFilter(Timestamp) AND status >= 500 GROUP BY ts ORDER BY ts LIMIT 1000",
+        "fillNulls": true
+      }
+    },
+    {
+      "id": "6a4da01da9593089208e2a4c", "x": 12, "y": 13, "w": 12, "h": 5,
+      "name": "4xx Errors / min",
+      "config": {
+        "configType": "sql", "displayType": "line",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT $__timeInterval(Timestamp) AS ts, sum(count) AS errors FROM logs.nginx_errors_per_min WHERE $__timeFilter(Timestamp) AND status >= 400 AND status < 500 GROUP BY ts ORDER BY ts LIMIT 1000",
+        "fillNulls": true
+      }
+    },
+    {
+      "id": "6a4da01da9593089208e2a4d", "x": 0, "y": 18, "w": 12, "h": 5,
+      "name": "Top 20 Requested URLs",
+      "config": {
+        "configType": "sql", "displayType": "table",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT request_uri, request_method, sum(count) AS total, sum(errors) AS errors_5xx FROM logs.nginx_top_urls_per_hour WHERE $__timeFilter(Timestamp) GROUP BY request_uri, request_method ORDER BY total DESC LIMIT 20"
+      }
+    },
+    {
+      "id": "6a4da01da9593089208e2a4e", "x": 12, "y": 18, "w": 12, "h": 5,
+      "name": "Top 20 URLs by 5xx Errors",
+      "config": {
+        "configType": "sql", "displayType": "table",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT request_uri, request_method, sum(errors) AS errors_5xx, sum(count) AS total FROM logs.nginx_top_urls_per_hour WHERE $__timeFilter(Timestamp) GROUP BY request_uri, request_method ORDER BY errors_5xx DESC LIMIT 20"
+      }
+    },
+    {
+      "id": "6a4da01da9593089208e2a4f", "x": 0, "y": 23, "w": 8, "h": 5,
+      "name": "Top 20 Client IPs",
+      "config": {
+        "configType": "sql", "displayType": "table",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT toString(remote_addr) AS ip, count() AS requests, countIf(status >= 400) AS errors FROM logs.nginx_access WHERE $__timeFilter_ms(Timestamp) GROUP BY ip ORDER BY requests DESC LIMIT 20"
+      }
+    },
+    {
+      "id": "6a4da01da9593089208e2a50", "x": 8, "y": 23, "w": 8, "h": 5,
+      "name": "Top 10 User Agents",
+      "config": {
+        "configType": "sql", "displayType": "table",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT http_user_agent, count() AS requests FROM logs.nginx_access WHERE $__timeFilter_ms(Timestamp) GROUP BY http_user_agent ORDER BY requests DESC LIMIT 10"
+      }
+    },
+    {
+      "id": "6a4da01da9593089208e2a51", "x": 16, "y": 23, "w": 8, "h": 5,
+      "name": "Top 10 Referers",
+      "config": {
+        "configType": "sql", "displayType": "table",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT http_referer, count() AS requests FROM logs.nginx_access WHERE $__timeFilter_ms(Timestamp) AND http_referer != '' GROUP BY http_referer ORDER BY requests DESC LIMIT 10"
+      }
+    },
+    {
+      "id": "6a4da01da9593089208e2a52", "x": 0, "y": 28, "w": 12, "h": 4,
+      "name": "Requests by Host",
+      "config": {
+        "configType": "sql", "displayType": "table",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT http_host, sum(count) AS total, sumIf(count, status >= 500) AS errors_5xx FROM logs.nginx_requests_per_min WHERE $__timeFilter(Timestamp) GROUP BY http_host ORDER BY total DESC LIMIT 100"
+      }
+    },
+    {
+      "id": "6a4da01da9593089208e2a53", "x": 12, "y": 28, "w": 12, "h": 4,
+      "name": "Top Countries",
+      "_dependency": "Requires GeoIP enrichment enabled in vector.yaml (geoip_enrich transform). country_name is empty for rows ingested without GeoIP.",
+      "config": {
+        "configType": "sql", "displayType": "table",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT country_name, count() AS requests, countIf(status >= 500) AS errors_5xx FROM logs.nginx_access WHERE $__timeFilter_ms(Timestamp) AND country_name != '' GROUP BY country_name ORDER BY requests DESC LIMIT 20"
+      }
+    },
+    {
+      "id": "6a4da01da9593089208e2a54", "x": 0, "y": 32, "w": 24, "h": 6,
+      "name": "Recent Error Logs",
+      "config": {
+        "configType": "sql", "displayType": "table",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT Timestamp, toString(remote_addr) AS ip, request_method, request_uri, status, Body FROM logs.nginx_access WHERE $__timeFilter_ms(Timestamp) AND SeverityText = 'ERROR' ORDER BY Timestamp DESC LIMIT 100"
+      }
+    }
+  ]
+}

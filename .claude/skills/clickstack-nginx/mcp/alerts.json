@@ -1,0 +1,51 @@
+{
+  "_final": true,
+  "_note": "FINALIZED against the real clickstack_save_alert schema (Task C2, 2026-07-08). Both alerts created live, state OK, wired to a Slack webhook destination created by the user in the HyperDX UI (webhookId 6a4d9cf46aea0c59da03fcb2) — see spec.md Known Gaps §8: no MCP/REST endpoint exists to create webhooks, only to list them.",
+
+  "alerts": [
+    {
+      "id": "6a4da04d10d17c6584b594f2",
+      "name": "Nginx — High 5xx Error Rate",
+      "_tile": "Error Rate % (5xx) — tileId 6a4da01da9593089208e2a43 in mcp/dashboard.json",
+      "_description": "Fires when more than 5% of all nginx requests return 5xx status in any 5-minute window. Industry baseline: alert at 1% for SLO-sensitive services; 5% is a safe default for general use.",
+      "source": "tile",
+      "dashboardId": "6a4d9f0d4357920257f6ec1c",
+      "tileId": "6a4da01da9593089208e2a43",
+      "threshold": 5,
+      "thresholdType": "above",
+      "interval": "5m",
+      "channel": {
+        "type": "webhook",
+        "webhookId": "6a4d9cf46aea0c59da03fcb2"
+      },
+      "message": "Nginx 5xx error rate exceeded 5% in the last 5 minutes. Check tile 'Top 20 URLs by 5xx Errors' and 'Recent Error Logs' for root cause."
+    },
+
+    {
+      "id": "6a4da04f10d17c6584b594fd",
+      "name": "Nginx — High P95 Latency",
+      "_tile": "P95 Latency — tileId 6a4da01da9593089208e2a44 in mcp/dashboard.json",
+      "_dependency": "Requires extended nginx log format with $request_time. Value is null for combined-format-only deployments — alert will never fire until request_time is populated.",
+      "_description": "Fires when the 95th-percentile request latency exceeds 2000ms in any 5-minute window. Adjust threshold based on your SLO.",
+      "source": "tile",
+      "dashboardId": "6a4d9f0d4357920257f6ec1c",
+      "tileId": "6a4da01da9593089208e2a44",
+      "threshold": 2000,
+      "thresholdType": "above",
+      "interval": "5m",
+      "channel": {
+        "type": "webhook",
+        "webhookId": "6a4d9cf46aea0c59da03fcb2"
+      },
+      "message": "Nginx P95 latency exceeded 2000ms in the last 5 minutes. Check 'Top 20 Requested URLs' for slow endpoints."
+    },
+
+    {
+      "id": "alert_dead_letter",
+      "name": "Nginx — Parse Failures",
+      "_note": "Not implementable via clickstack_save_alert — dead letter is a local file, not a ClickHouse table, and no tile/saved-search can be built over it.",
+      "_implementation": "Monitor via: (a) Vector metrics endpoint clickstack_nginx_parse_errors_total at :8686/metrics, or (b) a Prometheus alert on that counter.",
+      "_prometheus_rule": "alert: NginxParseFailures\n  expr: increase(clickstack_nginx_parse_errors_total[5m]) > 0\n  for: 1m\n  annotations:\n    summary: Nginx log parse failures detected — log format may have changed."
+    }
+  ]
+}

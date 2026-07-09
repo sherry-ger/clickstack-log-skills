@@ -1,0 +1,210 @@
+# ClickStack Log Skills
+
+A library of Claude Code skills that automate end-to-end log ingestion into
+**ClickStack Cloud** (ClickHouse's managed observability platform). Each skill
+covers one log type — point it at your logs, and it creates the ClickHouse
+schema, materialized views, an ingestion config, a HyperDX dashboard, and
+alerts, all via MCP.
+
+## Status
+
+| Skill | Status | Invoke with |
+|-------|--------|-------------|
+| `clickstack-nginx` | ✅ complete, live-validated | "set up nginx logs" |
+| `clickstack-apache` | ✅ complete, live-validated | "ingest apache logs" |
+| `clickstack-syslog` | ✅ complete, live-validated (incl. SSH Auth sub-variant) | "set up syslog" |
+| `clickstack-json-generic` | ✅ complete, live-validated | "ingest json logs" |
+
+"Live-validated" means schema, dashboard, and alerts were applied to real
+ClickHouse Cloud and verified with test data — not just authored. See
+`prompt_plan.md` for the full task-by-task history, including every bug found
+during validation and how it was fixed.
+
+**Known gap:** registering a ClickHouse table as a HyperDX "data source" (
+required for the Search tab to show anything) has no working MCP tool or REST
+API today — it's a manual, one-time step per table via the HyperDX UI. This
+looks like a bug in the managed ClickStack API, not an intentional limitation
+— self-hosted HyperDX has full CRUD on sources. See
+`setup/data_source_registration.md` for the full investigation.
+
+## Architecture
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                      Claude Code + Skills                    │
+│                                                              │
+│  ┌──────────────┐    ┌─────────────────────┐                │
+│  │ mcp-clickhouse│    │ ClickStack MCP      │                │
+│  │              │    │ (clickstack_*)      │                │
+│  │ • run_query  │    │ • clickstack_       │                │
+│  │ • list_dbs   │    │   save_dashboard    │                │
+│  │ • list_tables│    │ • clickstack_       │                │
+│  └──────┬───────┘    │   save_alert        │                │
+│         │            │ • clickstack_       │                │
+│         │            │   list_sources      │                │
+│         │            │ • clickstack_search │                │
+│         │            │ • clickstack_       │                │
+│         │            │   query_tile        │                │
+│         │            └────────┬────────────┘                │
+└─────────┼─────────────────────┼──────────────────────────────┘
+          │                     │
+          ▼                     ▼
+┌──────────────────┐  ┌──────────────────┐
+│ ClickHouse Cloud │  │ ClickStack Cloud │
+│ (HTTPS :8443)    │  │ (HyperDX UI)     │
+│                  │  │                  │
+│ • logs.*  tables │  │ • Dashboards     │
+│ • MVs            │  │ • Alerts         │
+│ • Indexes        │  │ • Data Sources   │
+└────────▲─────────┘  └──────────────────┘
+         │
+         │  Direct insert (HTTPS :8443)
+         │
+┌────────┴──────────────────────────────────┐
+│          Ingestion Layer                   │
+│                                            │
+│  ┌────────┐  ┌───────────┐  ┌──────────┐ │
+│  │ Vector │  │ Fluent Bit│  │ Fluentd  │ │
+│  └────────┘  └───────────┘  └──────────┘ │
+│          (user-deployed)                   │
+└────────────────────────────────────────────┘
+```
+
+Each skill picks between two schema strategies depending on the log type:
+
+- **Path B (custom table)** — nginx, apache, syslog: hand-typed columns per
+  known field, `LogAttributes Map(...)` for overflow. Best query performance.
+- **Path B (generic table)** — json-generic: one fixed table,
+  `LogAttributes JSON` (ClickHouse's native semi-structured type) absorbs an
+  entire unknown schema, auto-split into typed sub-columns.
+- **Path A (OTel-native)** — all skills also support writing to the shared
+  `otel_logs` table via an OTel Collector, for trace correlation.
+
+Every skill's core columns (`Timestamp`, `TraceId`, `SpanId`, `SeverityText`,
+`SeverityNumber`, `ServiceName`, `Body`, `LogAttributes`) are identical in name,
+type, and default across the whole project — see `common/COMMON.md` §6 — so
+cross-log-type correlation (join on `TraceId`, filter by `ServiceName`,
+time-align on `Timestamp`) works the same way regardless of which skill's
+table you're querying.
+
+## Using these skills in Claude Code
+
+### How Claude Code finds them
+
+Claude Code auto-discovers **project-local skills**: any directory under
+`.claude/skills/` containing a `SKILL.md` with YAML frontmatter (`name`,
+`description`) is automatically available the moment you open this repo in
+Claude Code — no install step, no registration command. This is already true
+for this repo today; the five skills here (`clickstack-setup` +
+the four log-type skills) just work as soon as you `cd` into it and start a
+Claude Code session.
+
+**Using these skills in a different project:** project-local skills are
+scoped to the repo they live in. To use them elsewhere, copy the relevant
+`.claude/skills/clickstack-*` directories AND `common/` (the shared
+conventions/templates every skill reads) into the target repo's `.claude/skills/`
+and `common/` respectively — the skills reference `common/COMMON.md` by
+relative path, so it needs to travel with them. Packaging these as a proper
+Claude Code **plugin** (installable across projects without copying files) is
+a documented future option — see `spec.md`'s "Distribution note" — but isn't
+set up yet; today, copying the directories is the supported path.
+
+### How to invoke a skill
+
+Two ways, both work:
+
+1. **Natural language** — just describe what you want in a normal message,
+   using language close to a skill's trigger phrases (each skill's `SKILL.md`
+   frontmatter lists several). Claude Code matches your request against every
+   available skill's `description` and invokes the right one automatically.
+   No special syntax needed.
+2. **Explicit slash-style invocation** — type `/<skill-name>` (e.g.
+   `/clickstack-nginx`) to invoke a specific skill directly, bypassing
+   automatic matching. Useful when you know exactly which skill you want and
+   don't want to rely on phrasing.
+
+Either way, once invoked, the skill's `SKILL.md` runbook takes over — it
+interviews you for the details it needs (log file path, retention period,
+service name, etc.), then executes the schema/dashboard/ingestion setup steps
+itself via the connected MCP servers.
+
+### Trigger phrases by skill
+
+| Skill | Try saying |
+|-------|-----------|
+| `clickstack-setup` | "set up clickstack", "connect clickstack" |
+| `clickstack-nginx` | "set up nginx logs", "ingest nginx access logs" |
+| `clickstack-apache` | "ingest apache logs", "set up apache logs" |
+| `clickstack-syslog` | "set up syslog", "ssh auth logs", "ssh brute force detection" |
+| `clickstack-json-generic` | "ingest json logs", "unknown schema json logs" |
+
+(Full trigger-phrase lists are in each skill's `SKILL.md` frontmatter.)
+
+## Quickstart
+
+```bash
+# 1. Connect both MCP servers and validate the environment
+# (in Claude Code): "set up clickstack"
+
+# 2. Run any log skill — it interviews you, then builds everything
+# (in Claude Code): "set up nginx logs"
+# (in Claude Code): "ingest apache logs"
+# (in Claude Code): "set up syslog"
+# (in Claude Code): "ingest json logs"
+
+# 3. Deploy the generated ingestion config on your log-producing host
+vector --config .claude/skills/clickstack-nginx/ingestion/vector.yaml
+
+# 4. Register the table as a HyperDX data source (manual, see "Known gap" above)
+# ClickHouse Cloud console → your service → ClickStack/HyperDX tab →
+# Team Settings → Sources → Add Source
+```
+
+See `.claude/skills/clickstack-setup/README.md` for detailed MCP connection
+instructions, and each skill's own `README.md` for its specific schema,
+dashboard, and ingestion details.
+
+## Repository layout
+
+```
+.
+├── spec.md                  # Full project specification
+├── prompt_plan.md           # Task-by-task build log — every bug found and fixed
+├── README.md                # This file
+├── common/
+│   ├── COMMON.md             # Cross-skill conventions: schema, severity mapping,
+│   │                         #   codecs, indexes, JSON type policy, MV registration
+│   ├── enrichment/           # GeoIP / user-agent enrichment SQL, shared across skills
+│   └── templates/            # Jinja2 templates for common MV/ingestion patterns
+├── setup/
+│   ├── mcp_tool_schemas.md          # Verified clickstack_* MCP tool parameter shapes
+│   ├── data_source_registration.md  # Full investigation of the data-source-registration gap
+│   └── test_dashboard.json          # Schema-discovery scratch dashboard (Task B2)
+├── sample_logs/              # Real-world test data for each log type
+└── .claude/skills/
+    ├── clickstack-setup/      # Meta-skill: connect MCPs, validate environment
+    ├── clickstack-nginx/      # schema/ ingestion/ mcp/ test/ SKILL.md README.md
+    ├── clickstack-apache/     # (same structure)
+    ├── clickstack-syslog/     # (same structure, plus an SSH Auth sub-variant)
+    └── clickstack-json-generic/  # (same structure, plus a schema-detection wizard)
+```
+
+Every `clickstack-*` skill directory follows the same internal shape:
+`schema/` (table + materialized view DDL), `ingestion/` (Vector/Fluent
+Bit/Fluentd/OTel Collector configs), `mcp/` (dashboard + alert definitions),
+`test/` (sample data + validation queries), `SKILL.md` (the assistant-facing
+runbook), `README.md` (the human-facing reference).
+
+## Contributing a new log type
+
+1. Read `common/COMMON.md` first — schema conventions, severity mapping,
+   codec/index rules, and the JSON-vs-Map type policy apply to every skill.
+2. Copy an existing skill's directory structure as a starting point — nginx
+   for a fixed-schema HTTP-like log, json-generic for an unknown-schema log.
+3. Author the schema and all artifacts first (matching the "Phase A" pattern
+   in `prompt_plan.md`), then apply to live ClickHouse Cloud and validate with
+   real test data before considering it complete — every skill in this
+   project has found at least one real bug during live validation that static
+   authoring alone didn't catch.
+4. Update this file's status table and `.claude/skills/clickstack-setup/README.md`'s
+   skill table when done.

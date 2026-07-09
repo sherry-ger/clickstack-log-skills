@@ -1,0 +1,213 @@
+# =============================================================================
+# vector.yaml — Apache access log ingestion for ClickStack (Path B)
+# =============================================================================
+# UNTESTED — authored statically per user request, not yet run against a live
+# Vector install. Verify `parse_apache_log`'s exact returned field names against
+# your installed Vector version's VRL function reference before production use
+# (https://vector.dev/docs/reference/vrl/functions/#parse_apache_log) — same
+# caution applies to fluent-bit.conf/fluentd.conf/otel-collector.yaml in this
+# directory. nginx's equivalent files were live-verified in Task C1-C3; apache's
+# have not been (deliberately, per user instruction — schema/dashboard first).
+#
+# Install Vector:
+#   curl --proto '=https' --tlsv1.2 -sSf https://sh.vector.dev | bash
+#
+# Run:
+#   vector --config .claude/skills/clickstack-apache/ingestion/vector.yaml
+#
+# Test against sample data (reads from beginning, exits when file exhausted):
+#   APACHE_LOG_PATH=.claude/skills/clickstack-apache/test/sample_access.log \
+#   vector --config .claude/skills/clickstack-apache/ingestion/vector.yaml
+#
+# Required environment variables:
+#   CLICKHOUSE_HOST      e.g. abc123.us-east-1.aws.clickhouse.cloud
+#   CLICKHOUSE_USER      e.g. default
+#   CLICKHOUSE_PASSWORD  your ClickHouse Cloud password
+#
+# Optional environment variables:
+#   APACHE_LOG_PATH      default: /var/log/apache2/access.log (Debian/Ubuntu)
+#                        RHEL/CentOS/Fedora default is /var/log/httpd/access_log —
+#                        set this env var explicitly on those distros.
+#   APACHE_SERVICE_NAME  default: apache  (ServiceName column in HyperDX)
+#   APACHE_SERVICE_HOST  default: ""      (http_host when using default combined
+#                        format, which has no vhost field — see custom_table.sql)
+#
+# Log format handled: Apache "combined" (default)
+#   %h %l %u %t "%r" %>s %b "%{Referer}i" "%{User-agent}i"
+#
+# For latency, add %D (microseconds) to your Apache LogFormat directive and
+# uncomment the request_time_us line in the transform below — see
+# schema/custom_table.sql header for the exact LogFormat string.
+#
+# Apache has no standard JSON access log format (unlike nginx's escape=json
+# log_format) — no JSON variant is provided here.
+# =============================================================================
+
+data_dir: "/var/lib/vector"
+
+# Expose Vector's internal metrics (including apache_parse_errors_total) on
+# http://127.0.0.1:8687/metrics (different port from nginx's 8686 so both can
+# run on the same host). Scrape with Prometheus or use `vector top`.
+api:
+  enabled: true
+  address: "127.0.0.1:8687"
+
+# -----------------------------------------------------------------------------
+# SOURCE: tail apache combined access log
+# -----------------------------------------------------------------------------
+sources:
+  apache_logs:
+    type: file
+    include:
+      - "${APACHE_LOG_PATH:-/var/log/apache2/access.log}"
+    read_from: "beginning"
+    fingerprint:
+      strategy: "checksum"
+
+# -----------------------------------------------------------------------------
+# TRANSFORM: parse, remap, derive severity
+# -----------------------------------------------------------------------------
+transforms:
+  parse:
+    type: remap
+    inputs: ["apache_logs"]
+    # drop_on_abort: false routes failed events to parse.dropped instead of
+    # silently discarding them — caught by dead_letter_format below.
+    drop_on_abort: false
+    source: |
+      # 1. Preserve the original log line BEFORE any modification. Required by
+      #    every ClickStack skill — full-text indexed via idx_lower_body.
+      .Body = string!(.message)
+
+      # 2. Parse Apache combined log format.
+      parsed, err = parse_apache_log(.message, "combined")
+      if err != null {
+        log("apache parse error: " + string!(err), level: "warn")
+        abort
+      }
+      . |= parsed
+
+      # 3. Map VRL field names → schema column names.
+      #    parse_apache_log("combined") returns: host, identity, user, method,
+      #    path, protocol, status (int), size (int or "-"), referrer, agent, timestamp.
+      #    "identity" (the RFC 1413 ident field, %l) is almost always "-" in
+      #    practice and has no dedicated schema column — dropped, same as nginx.
+      .remote_addr      = del(.host)          # dotted-decimal string; ClickHouse coerces to IPv4
+      .remote_user      = del(.user) ?? ""
+      .request_method   = del(.method) ?? ""
+      .request_uri      = del(.path) ?? ""
+      .http_version     = del(.protocol) ?? ""
+      .body_bytes_sent  = del(.size) ?? 0
+      .http_referer     = del(.referrer) ?? ""
+      .http_user_agent  = del(.agent) ?? ""
+      .Timestamp        = del(.timestamp)     # Vector timestamp type; serialized as ISO 8601
+      del(.identity)
+
+      # 4. request_time_us: microseconds, only present if your Apache LogFormat
+      #    includes %D. Default combined format does not — defaults to 0.
+      #    If you added %D, uncomment (it will appear as a trailing field your
+      #    LogFormat defines — adjust the parse step or add a regex_parser for it):
+      #      .request_time_us = to_int(.request_time_us) ?? 0
+      .request_time_us = 0
+
+      # 5. http_host: virtual host serving the request. Combined format has no
+      #    Host header field. Options: static value via APACHE_SERVICE_HOST env
+      #    var (single-vhost deployments), switch to vhost_combined LogFormat
+      #    (%v prefix) and parse it, or leave empty.
+      .http_host = "${APACHE_SERVICE_HOST:-}"
+
+      # 6. Service identity — shown in HyperDX service grouping.
+      .ServiceName = "${APACHE_SERVICE_NAME:-apache}"
+
+      # 7. Severity derived from HTTP status code (see common/COMMON.md §4).
+      .SeverityText   = if .status >= 500 { "ERROR" }
+        else if .status >= 400 { "WARN" }
+        else { "INFO" }
+      .SeverityNumber = if .status >= 500 { 17 }
+        else if .status >= 400 { 13 }
+        else { 9 }
+
+      # 8. Trace context — empty defaults. Populate if Apache emits trace IDs
+      #    via mod_opentelemetry or similar.
+      .TraceId    = ""
+      .SpanId     = ""
+      .TraceFlags = 0
+
+      # 9. Overflow attributes map.
+      .LogAttributes = {}
+
+      # 10. Remove Vector-internal fields not in the ClickHouse schema.
+      del(.message)
+      del(.source_type)
+      del(.file)
+
+# -----------------------------------------------------------------------------
+# TRANSFORM (optional): GeoIP enrichment — identical pattern to clickstack-nginx.
+# See that skill's vector.yaml for the full commented block; same steps apply
+# here with target table logs.apache_access.
+# -----------------------------------------------------------------------------
+
+# -----------------------------------------------------------------------------
+# TRANSFORM: dead letter cleanup — catches events that aborted in parse.
+# -----------------------------------------------------------------------------
+  dead_letter_format:
+    type: remap
+    inputs: ["parse.dropped"]
+    source: |
+      body = string(.Body) ?? string!(.message)
+      . = { "timestamp": now(), "body": body }
+
+# -----------------------------------------------------------------------------
+# TRANSFORM: parse error counter.
+# Metric: clickstack_apache_parse_errors_total
+# Scraped from http://127.0.0.1:8687/metrics.
+# -----------------------------------------------------------------------------
+  parse_error_counter:
+    type: log_to_metric
+    inputs: ["parse.dropped"]
+    metrics:
+      - type: counter
+        field: body
+        name: apache_parse_errors_total
+        namespace: clickstack
+
+# -----------------------------------------------------------------------------
+# SINK: ClickHouse Cloud — successful events
+# -----------------------------------------------------------------------------
+sinks:
+  clickhouse_cloud:
+    type: clickhouse
+    inputs: ["parse"]
+    endpoint: "https://${CLICKHOUSE_HOST}:8443"
+    database: "logs"
+    table: "apache_access"
+    skip_unknown_fields: true
+    date_time_best_effort: true
+    compression: "gzip"
+
+    auth:
+      strategy: "basic"
+      user: "${CLICKHOUSE_USER}"
+      password: "${CLICKHOUSE_PASSWORD}"
+
+    batch:
+      max_bytes: 10485760   # 10 MB
+      timeout_secs: 5
+
+    buffer:
+      type: "disk"
+      max_size: 1073741824  # 1 GB
+      when_full: "block"
+
+    request:
+      concurrency: "adaptive"
+
+  # ---------------------------------------------------------------------------
+  # SINK: dead letter file — parse failures.
+  # ---------------------------------------------------------------------------
+  dead_letter_file:
+    type: file
+    inputs: ["dead_letter_format"]
+    path: "/var/log/vector/apache_dead_letter_%Y-%m-%d.log"
+    encoding:
+      codec: json

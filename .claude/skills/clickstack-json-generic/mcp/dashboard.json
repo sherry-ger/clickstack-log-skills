@@ -1,0 +1,105 @@
+{
+  "_final": true,
+  "_note": "FINALIZED against the real clickstack_save_dashboard schema (Task D3, 2026-07-08). Created live as dashboard id 6a4ee00273fd79008bd2dc46 ('JSON Generic Overview'). LIVE BUG FOUND AND FIXED: the draft's 6 tiles had no dedicated 'Error Rate %' scalar tile — mcp/alerts.json's draft pointed the alert at 'Events by Severity' (a multi-series stacked_bar with fatal/error/warn/info/debug columns, no percentage semantics), which is not a valid alert target the way nginx/apache/syslog's number-tile alerts are. Added a real 'Error Rate %' number tile (7 tiles total now) and repointed the alert at it. All 7 tiles verified with clickstack_query_tile against real test data (50 rows: 30 nginx-log-shaped INFO events + 20 ERROR/FATAL events) — 'Top Attribute Paths' correctly discovered all 11 distinct fields across BOTH JSON shapes in the same generic table, proving the core design works.",
+  "_hyperdx_limitations": [
+    "logs.json_generic and its rollups are NOT registered ClickStack sources (see setup/data_source_registration.md), so every tile here is a raw-SQL tile (configType: \"sql\") using connectionId, not a builder tile.",
+    "Real displayType enum for SQL tiles is only line | stacked_bar | table | number | pie — no 'search'. 'Recent Logs' uses table.",
+    "'Events by Severity' will show a single flat 'INFO' bar for any deployment that didn't map a real severity field during ingestion setup (see ingestion configs' CUSTOMIZE points) — that's expected, not a bug."
+  ],
+  "_extending_this_dashboard": "Once you know your real field names (from 'Top Attribute Paths' or by inspecting your source JSON directly), add tiles like: SELECT LogAttributes.status, count() FROM logs.json_generic WHERE $__timeFilter_ms(Timestamp) GROUP BY LogAttributes.status — dot notation works for nested paths too, e.g. LogAttributes.upstreams.trac-backend.peers for array-of-object fields (returns Array(JSON), use arrayJoin to flatten). See test/validate.sql for worked examples against sample_logs/nginx_json_logs.txt's actual fields (remote_ip, request, response, bytes, agent).",
+
+  "id": "6a4ee00273fd79008bd2dc46",
+  "name": "JSON Generic Overview",
+  "tags": ["json-generic"],
+  "tiles": [
+    {
+      "id": "6a4ee00273fd79008bd2dc3f",
+      "name": "Total Events",
+      "x": 0, "y": 0, "w": 4, "h": 3,
+      "config": {
+        "configType": "sql", "displayType": "number",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT sum(count) AS value FROM logs.json_generic_events_per_min WHERE $__timeFilter(Timestamp)",
+        "numberFormat": { "output": "number", "thousandSeparated": true }
+      }
+    },
+    {
+      "id": "6a4ee00273fd79008bd2dc40",
+      "name": "Events / min",
+      "x": 4, "y": 0, "w": 4, "h": 3,
+      "config": {
+        "configType": "sql", "displayType": "number",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT round(sum(count) / (({endDateMilliseconds:Int64} - {startDateMilliseconds:Int64}) / 60000.0), 1) AS value FROM logs.json_generic_events_per_min WHERE $__timeFilter(Timestamp)"
+      }
+    },
+    {
+      "id": "6a4ee06573fd79008bd2dd95",
+      "name": "Error Rate %",
+      "x": 8, "y": 0, "w": 4, "h": 3,
+      "_alert": "alert_error_rate in mcp/alerts.json",
+      "_description": "Added live — the original draft omitted a dedicated scalar tile for this, see this file's top-level _note.",
+      "config": {
+        "configType": "sql", "displayType": "number",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT round(sumIf(count, SeverityText IN ('ERROR','FATAL')) / sum(count) * 100, 2) AS value FROM logs.json_generic_events_per_min WHERE $__timeFilter(Timestamp)",
+        "numberFormat": { "output": "number", "unit": " %" }
+      }
+    },
+    {
+      "id": "6a4ee00273fd79008bd2dc41",
+      "name": "Unique Service Names",
+      "x": 12, "y": 0, "w": 4, "h": 3,
+      "config": {
+        "configType": "sql", "displayType": "number",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT uniq(ServiceName) AS value FROM logs.json_generic WHERE $__timeFilter_ms(Timestamp)",
+        "numberFormat": { "output": "number", "thousandSeparated": true }
+      }
+    },
+    {
+      "id": "6a4ee00273fd79008bd2dc42",
+      "name": "Unique Attribute Paths",
+      "x": 16, "y": 0, "w": 4, "h": 3,
+      "_description": "How many distinct JSON field paths have been seen — a rough schema-complexity gauge.",
+      "config": {
+        "configType": "sql", "displayType": "number",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT uniq(attr_path) AS value FROM logs.json_generic_paths_seen_15m WHERE $__timeFilter(Timestamp)",
+        "numberFormat": { "output": "number", "thousandSeparated": true }
+      }
+    },
+    {
+      "id": "6a4ee00273fd79008bd2dc43",
+      "name": "Events by Severity",
+      "x": 0, "y": 3, "w": 24, "h": 5,
+      "config": {
+        "configType": "sql", "displayType": "stacked_bar",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT $__timeInterval(Timestamp) AS ts, sumIf(count, SeverityText = 'FATAL') AS fatal, sumIf(count, SeverityText = 'ERROR') AS error, sumIf(count, SeverityText = 'WARN') AS warn, sumIf(count, SeverityText = 'INFO') AS info, sumIf(count, SeverityText = 'DEBUG') AS debug FROM logs.json_generic_events_per_min WHERE $__timeFilter(Timestamp) GROUP BY ts ORDER BY ts LIMIT 1000",
+        "fillNulls": true
+      }
+    },
+    {
+      "id": "6a4ee00273fd79008bd2dc44",
+      "name": "Top Attribute Paths",
+      "x": 0, "y": 8, "w": 12, "h": 6,
+      "_description": "Schema discovery tool — shows which JSON field paths actually exist in your data. Use this to find real field names before writing custom tiles.",
+      "config": {
+        "configType": "sql", "displayType": "table",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT attr_path, sum(count) AS occurrences FROM logs.json_generic_paths_seen_15m WHERE $__timeFilter(Timestamp) GROUP BY attr_path ORDER BY occurrences DESC LIMIT 50"
+      }
+    },
+    {
+      "id": "6a4ee00273fd79008bd2dc45",
+      "name": "Recent Logs",
+      "x": 12, "y": 8, "w": 12, "h": 6,
+      "config": {
+        "configType": "sql", "displayType": "table",
+        "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT Timestamp, ServiceName, SeverityText, Body FROM logs.json_generic WHERE $__timeFilter_ms(Timestamp) ORDER BY Timestamp DESC LIMIT 100"
+      }
+    }
+  ]
+}

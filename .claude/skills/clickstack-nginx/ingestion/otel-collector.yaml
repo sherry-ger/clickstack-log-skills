@@ -1,0 +1,235 @@
+# =============================================================================
+# otel-collector.yaml — Nginx access log ingestion for ClickStack (Path A)
+# =============================================================================
+#
+# PATH A vs PATH B:
+#   This config is Path A (OTel-native). Logs go to the standard otel_logs
+#   table via the ClickStack OTLP endpoint. Automatic trace correlation with
+#   otel_traces is the main benefit.
+#
+#   Path B (vector.yaml) writes to logs.nginx_access with typed columns,
+#   giving better query performance and compression. Use Path B unless you
+#   specifically need trace correlation or are already running an OTel pipeline.
+#
+# Collector distribution: otelcol-contrib required (filelog receiver, routing
+#   connector, basicauth extension, and file_storage extension are contrib-only).
+#   https://opentelemetry.io/docs/collector/installation/
+#
+# Run:
+#   otelcol-contrib --config otel-collector.yaml
+#
+# Architecture — two pipelines split by a routing connector:
+#
+#   filelog → transform → resource → routing ──(parsed)──► batch → otlphttp → ClickStack
+#                                            └─(unparsed)─► file  → dead letter log
+#
+#   Parse failures are detected by the absence of http.response.status_code after
+#   the transform processor. Unparsed records still carry Body (the raw log line)
+#   and are written to a local file rather than dropped.
+#
+# Where to find the managed ClickStack OTLP endpoint:
+#   ClickHouse Cloud console → your service → ClickStack tab → OTLP Endpoint.
+#   Format: https://<service>.clickhouse.cloud:4318
+#
+# Required environment variables:
+#   CLICKSTACK_OTLP_ENDPOINT  e.g. https://abc123.us-east-1.aws.clickhouse.cloud:4318
+#   CLICKHOUSE_USER           ClickHouse Cloud username
+#   CLICKHOUSE_PASSWORD       ClickHouse Cloud password
+#   NGINX_LOG_PATH            path to nginx access log (e.g. /var/log/nginx/access.log)
+# Optional:
+#   NGINX_SERVICE_HOST        value for http.host attribute (default: "")
+# =============================================================================
+
+extensions:
+  # basicauth wires CLICKHOUSE_USER / CLICKHOUSE_PASSWORD into the OTLP exporter.
+  basicauth/clickstack:
+    client_auth:
+      username: ${env:CLICKHOUSE_USER}
+      password: ${env:CLICKHOUSE_PASSWORD}
+
+  # file_storage backs the OTLP sending queue to disk so in-flight records
+  # survive Collector restarts and ClickStack outages without data loss.
+  file_storage:
+    directory: /var/lib/otelcol/queue
+    timeout:   10s
+
+# =============================================================================
+# RECEIVERS
+# =============================================================================
+receivers:
+  filelog:
+    include:
+      - ${env:NGINX_LOG_PATH}
+    # OTel filelog receiver puts the raw log line into LogRecord.Body automatically.
+    # Body preservation is free — no extra step needed (unlike Vector/Fluent Bit).
+    start_at: beginning
+    operators:
+      # Step 1: parse nginx combined format.
+      # on_error: send — if the regex doesn't match (malformed line), the record
+      # still flows through with Body intact and no parsed attributes. The routing
+      # connector below detects the missing http.response.status_code and routes
+      # to the dead letter pipeline.
+      - type: regex_parser
+        on_error: send
+        regex: '^(?P<remote_addr>[^ ]*) (?P<remote_user>[^ ]*) [^ ]* \[(?P<time_local>[^\]]*)\] "(?P<request_method>[^ ]+) (?P<request_uri>[^ ]*) (?P<http_version>[^"]*)" (?P<status>[0-9]+) (?P<body_bytes_sent>[0-9]+) "(?P<http_referer>[^"]*)" "(?P<http_user_agent>[^"]*)"'
+        parse_to: attributes
+        timestamp:
+          parse_from: attributes.time_local
+          layout: '%d/%b/%Y:%H:%M:%S %z'
+
+      # Step 2: cast status and body_bytes_sent to integers so the transform
+      # processor can do numeric comparisons (>= 500) rather than string matching.
+      - type: int_parser
+        on_error: send
+        parse_from: attributes.status
+
+      - type: int_parser
+        on_error: send
+        parse_from: attributes.body_bytes_sent
+
+# =============================================================================
+# PROCESSORS
+# =============================================================================
+processors:
+  # ---------------------------------------------------------------------------
+  # Transform: severity mapping + OTel semantic convention renames.
+  # Uses OTTL (OpenTelemetry Transformation Language).
+  # error_mode: ignore — if a statement references a missing attribute (i.e. a
+  # parse failure flowed through), log the error and continue. The record is not
+  # dropped; it reaches the routing connector with no http.response.status_code,
+  # which routes it to the dead letter pipeline.
+  # ---------------------------------------------------------------------------
+  transform:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          # Severity from HTTP status code (integer comparison).
+          - set(severity_number, 17) where attributes["status"] >= 500
+          - set(severity_text, "ERROR") where attributes["status"] >= 500
+          - set(severity_number, 13) where attributes["status"] >= 400 and attributes["status"] < 500
+          - set(severity_text, "WARN") where attributes["status"] >= 400 and attributes["status"] < 500
+          - set(severity_number, 9) where attributes["status"] < 400
+          - set(severity_text, "INFO") where attributes["status"] < 400
+
+          # Rename to OTel HTTP semantic conventions.
+          # HyperDX uses these keys for field recognition in otel_logs.
+          - set(attributes["http.request.method"], attributes["request_method"])
+          - delete_key(attributes, "request_method")
+          - set(attributes["url.path"], attributes["request_uri"])
+          - delete_key(attributes, "request_uri")
+          - set(attributes["http.response.status_code"], attributes["status"])
+          - delete_key(attributes, "status")
+          - set(attributes["client.address"], attributes["remote_addr"])
+          - delete_key(attributes, "remote_addr")
+          - set(attributes["http.response.body.size"], attributes["body_bytes_sent"])
+          - delete_key(attributes, "body_bytes_sent")
+          - set(attributes["user_agent.original"], attributes["http_user_agent"])
+          - delete_key(attributes, "http_user_agent")
+          - set(attributes["http.request.header.referer"], attributes["http_referer"])
+          - delete_key(attributes, "http_referer")
+          - set(attributes["http.version"], attributes["http_version"])
+          - delete_key(attributes, "http_version")
+
+          # Normalise sentinel values to empty string.
+          - replace_pattern(attributes["http.request.header.referer"], "^-$", "")
+          - replace_pattern(attributes["client.address"], "^-$", "")
+
+          # http.host from environment (combined format doesn't include Host header).
+          - set(attributes["http.host"], "${env:NGINX_SERVICE_HOST}")
+
+  # ---------------------------------------------------------------------------
+  # Resource: set service.name — becomes ServiceName column in otel_logs.
+  # ---------------------------------------------------------------------------
+  resource:
+    attributes:
+      - action: upsert
+        key:   service.name
+        value: nginx
+
+  # ---------------------------------------------------------------------------
+  # Batch: flush every 10s or 10K records for efficient OTLP delivery.
+  # ---------------------------------------------------------------------------
+  batch:
+    timeout:         10s
+    send_batch_size: 10000
+
+# =============================================================================
+# CONNECTORS
+# =============================================================================
+connectors:
+  # routing connector splits parsed vs unparsed records into separate pipelines.
+  # Records where http.response.status_code is nil failed to parse (on_error:send
+  # let them through with no attributes). Everything else goes to the main pipeline.
+  routing:
+    default_pipelines: [logs/main]
+    error_mode: ignore
+    table:
+      - statement: attributes["http.response.status_code"] == nil
+        pipelines: [logs/dead_letter]
+
+# =============================================================================
+# EXPORTERS
+# =============================================================================
+exporters:
+  # Main: OTLP to managed ClickStack endpoint.
+  otlphttp:
+    endpoint: ${env:CLICKSTACK_OTLP_ENDPOINT}
+    auth:
+      authenticator: basicauth/clickstack
+    tls:
+      insecure: false
+    retry_on_failure:
+      enabled:          true
+      initial_interval: 5s
+      max_interval:     30s
+      max_elapsed_time: 300s
+    sending_queue:
+      enabled:       true
+      storage:       file_storage   # disk-backed — survives restarts
+      num_consumers: 4
+      queue_size:    5000
+
+  # Dead letter: local file for parse failures.
+  # One JSON object per line: {"timestamp":..., "body":"<raw line>"}.
+  # Monitor with: wc -l /var/log/otelcol/nginx_dead_letter.json
+  # A non-zero and growing count means nginx log format changed or a new
+  # log line pattern is breaking the regex.
+  file/dead_letter:
+    path: /var/log/otelcol/nginx_dead_letter.json
+    rotation:
+      max_megabytes: 100
+      max_days:      7
+      max_backups:   3
+
+# =============================================================================
+# SERVICE
+# =============================================================================
+service:
+  extensions: [basicauth/clickstack, file_storage]
+
+  pipelines:
+    # Entry pipeline: parse + enrich → routing connector.
+    logs:
+      receivers:  [filelog]
+      processors: [transform, resource]
+      exporters:  [routing]
+
+    # Main pipeline: successfully parsed records → ClickStack.
+    logs/main:
+      receivers:  [routing]
+      processors: [batch]
+      exporters:  [otlphttp]
+
+    # Dead letter pipeline: unparsed records → local file.
+    logs/dead_letter:
+      receivers: [routing]
+      exporters: [file/dead_letter]
+
+  telemetry:
+    logs:
+      level: warn
+    metrics:
+      # Exposes otelcol_exporter_sent_log_records per exporter at :8888/metrics.
+      # Compare file/dead_letter count vs otlphttp count to monitor parse error rate.
+      address: 0.0.0.0:8888

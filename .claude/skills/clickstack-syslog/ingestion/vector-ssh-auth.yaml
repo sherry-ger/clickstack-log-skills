@@ -1,0 +1,155 @@
+# =============================================================================
+# vector-ssh-auth.yaml — SSH Auth log ingestion for ClickStack (Path B, sub-variant)
+# =============================================================================
+#
+# Same target table as vector.yaml (logs.syslog) — NO schema changes for this
+# sub-variant. Separate config file because this tails a local file on an SSH
+# server (a fundamentally different deployment target than vector.yaml's
+# network syslog listener), not because the schema differs.
+#
+# Handles BSD-style auth.log lines with NO <PRI> prefix (the local kernel log
+# daemon writes these without one) — Vector's native `syslog` source requires
+# <PRI> and would reject every line here, hence the separate file/regex
+# approach instead of reusing vector.yaml's `syslog` source.
+#
+# Install Vector:
+#   curl --proto '=https' --tlsv1.2 -sSf https://sh.vector.dev | bash
+#
+# Run:
+#   vector --config .claude/skills/clickstack-syslog/ingestion/vector-ssh-auth.yaml
+#
+# Test against sample data (real SSH brute-force log, BSD syslog format):
+#   SSH_AUTH_LOG_PATH=.claude/skills/clickstack-syslog/test/../../../../sample_logs/SSH.log \
+#   vector --config .claude/skills/clickstack-syslog/ingestion/vector-ssh-auth.yaml
+#
+# Required environment variables:
+#   CLICKHOUSE_HOST      e.g. abc123.us-east-1.aws.clickhouse.cloud
+#   CLICKHOUSE_USER      e.g. default
+#   CLICKHOUSE_PASSWORD  your ClickHouse Cloud password
+#
+# Optional environment variables:
+#   SSH_AUTH_LOG_PATH    default: /var/log/auth.log   (use /var/log/secure on RHEL/CentOS)
+#   SYSLOG_SERVICE_NAME  default: ssh-auth
+#
+# Known limitation: BSD syslog timestamps have no year field ("Dec 10 06:55:46").
+# This config assumes the current year, which is wrong for log lines from a
+# previous year read at year-boundary (e.g. replaying an old log file in
+# January). Acceptable for live tailing; be aware when re-ingesting archives.
+#
+# UNTESTED — authored, not yet run against a live auth.log or ClickHouse Cloud.
+# Regex verified against sample_logs/SSH.log by inspection only.
+# =============================================================================
+
+data_dir: "/var/lib/vector"
+
+api:
+  enabled: true
+  address: "127.0.0.1:8689"
+
+# -----------------------------------------------------------------------------
+# SOURCE: tail the auth log file directly.
+# -----------------------------------------------------------------------------
+sources:
+  ssh_auth_logs:
+    type: file
+    include:
+      - "${SSH_AUTH_LOG_PATH:-/var/log/auth.log}"
+    read_from: "beginning"
+    fingerprint:
+      strategy: "checksum"
+
+# -----------------------------------------------------------------------------
+# TRANSFORM: parse BSD syslog format (no <PRI>), derive severity heuristically.
+# -----------------------------------------------------------------------------
+transforms:
+  parse:
+    type: remap
+    inputs: ["ssh_auth_logs"]
+    drop_on_abort: false
+    source: |
+      # 1. Preserve the original line before any modification.
+      .Body = string!(.message)
+
+      # 2. Parse "Mon DD HH:MM:SS HOSTNAME APPNAME[PROCID]: MESSAGE".
+      #    PROCID is optional — some daemons omit the [pid] bracket.
+      parsed, err = parse_regex(.message,
+        r'^(?P<ts>\w{3}\s+\d{1,2} \d{2}:\d{2}:\d{2}) (?P<hostname>\S+) (?P<appname>[^\[:]+?)(?:\[(?P<procid>\d+)\])?: (?P<message>.*)$')
+      if err != null {
+        log("ssh-auth parse error: " + string!(err), level: "warn")
+        abort
+      }
+      . |= parsed
+
+      # 3. Timestamp: BSD format has no year — assume current year (see caveat above).
+      current_year = format_timestamp!(now(), format: "%Y")
+      .Timestamp = parse_timestamp(current_year + " " + .ts, format: "%Y %b %d %H:%M:%S") ?? now()
+      del(.ts)
+
+      # 4. Fields absent from this format entirely — wire-protocol-only columns.
+      .facility = ""
+      .facility_code = 0
+      .priority = 0
+      .structured_data = ""
+      .msgid = ""
+      .procid = to_string(.procid) ?? ""
+
+      # 5. Severity heuristic from message content (no <PRI> to derive it from —
+      #    see custom_table.sql header for the exact rule set this implements).
+      #
+      #    severity_code is derived FROM this heuristic (4=WARNING, 6=INFO), NOT
+      #    left at a hardcoded 0 — 0 is EMERG on the real RFC 5424 severity scale,
+      #    so a hardcoded 0 here would silently misclassify every SSH Auth event
+      #    as an emergency in the dashboard's severity_code-based KPIs (Error
+      #    Rate %, Critical/Emergency Count, Events/min by Severity). This was
+      #    caught during live test-data validation, before any SSH Auth data had
+      #    actually been ingested — see prompt_plan.md D2 for the full note.
+      msg_lower = downcase(.message)
+      .SeverityText = if contains(msg_lower, "failed password")
+          || contains(msg_lower, "authentication failure")
+          || contains(msg_lower, "possible break-in attempt")
+          || contains(msg_lower, "invalid user") { "WARN" }
+        else { "INFO" }
+      .SeverityNumber = if .SeverityText == "WARN" { 13 } else { 9 }
+      .severity_code = if .SeverityText == "WARN" { 4 } else { 6 }
+
+      # 6. Service identity.
+      .ServiceName = "${SYSLOG_SERVICE_NAME:-ssh-auth}"
+
+      # 7. Overflow attributes map — unused here.
+      .LogAttributes = {}
+
+      # 8. Cleanup.
+      del(.message)
+      del(.source_type)
+      del(.file)
+
+# -----------------------------------------------------------------------------
+# SINK: ClickHouse Cloud — same table as wire-protocol syslog.
+# -----------------------------------------------------------------------------
+sinks:
+  clickhouse_cloud:
+    type: clickhouse
+    inputs: ["parse"]
+    endpoint: "https://${CLICKHOUSE_HOST}:8443"
+    database: "logs"
+    table: "syslog"
+    skip_unknown_fields: true
+    date_time_best_effort: true
+    compression: "gzip"
+
+    auth:
+      strategy: "basic"
+      user: "${CLICKHOUSE_USER}"
+      password: "${CLICKHOUSE_PASSWORD}"
+
+    batch:
+      max_bytes: 10485760
+      timeout_secs: 5
+
+    buffer:
+      type: "disk"
+      max_size: 1073741824
+      when_full: "block"
+
+    request:
+      concurrency: "adaptive"

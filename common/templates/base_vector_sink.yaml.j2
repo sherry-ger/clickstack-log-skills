@@ -1,0 +1,67 @@
+{#
+  base_vector_sink.yaml.j2
+  ───────────────────────────────────────────────────────────────────────────────
+  Purpose:
+    Generates a Vector sink block for ClickHouse Cloud. Paste into a complete
+    vector.yaml after your source and transform sections.
+
+  Parameters:
+    sink_name          (str)  e.g. "clickhouse_cloud"
+    transform_name     (str)  the transform output this sink reads from, e.g. "parse"
+    clickhouse_host    (str)  e.g. "abc123.us-east-1.aws.clickhouse.cloud"
+    clickhouse_port    (int)  default 8443
+    database           (str)  e.g. "logs"
+    table              (str)  e.g. "nginx_access"
+    clickhouse_user    (str)  env var name, e.g. "CLICKHOUSE_USER"
+    clickhouse_password (str) env var name, e.g. "CLICKHOUSE_PASSWORD"
+
+  All credentials are read from environment variables — never hardcode.
+
+  Usage (Jinja2):
+    from jinja2 import Template
+    block = Template(open("base_vector_sink.yaml.j2").read()).render(
+        sink_name="clickhouse_cloud",
+        transform_name="parse",
+        clickhouse_host="abc123.us-east-1.aws.clickhouse.cloud",
+        clickhouse_port=8443,
+        database="logs",
+        table="nginx_access",
+        clickhouse_user="CLICKHOUSE_USER",
+        clickhouse_password="CLICKHOUSE_PASSWORD",
+    )
+
+  Reference implementation: apache.toml in this project.
+  ───────────────────────────────────────────────────────────────────────────────
+#}
+
+[sinks.{{ sink_name }}]
+type                  = "clickhouse"
+inputs                = ["{{ transform_name }}"]
+endpoint              = "https://{{ clickhouse_host }}:{{ clickhouse_port | default(8443) }}"
+database              = "{{ database }}"
+table                 = "{{ table }}"
+skip_unknown_fields   = true
+date_time_best_effort = true
+compression           = "gzip"
+
+  [sinks.{{ sink_name }}.auth]
+  strategy = "basic"
+  user     = "${{{ clickhouse_user }}}"
+  password = "${{{ clickhouse_password }}}"
+
+  # Batch: flush when 10 MB or 5 seconds elapsed, whichever comes first.
+  # For high-volume ingestion raise max_bytes to 25MB or max_events to 500000.
+  [sinks.{{ sink_name }}.batch]
+  max_bytes    = 10485760   # 10 MB
+  timeout_secs = 5
+
+  # Disk buffer: survives Vector restarts without data loss.
+  # Increase max_size for high-lag scenarios (e.g. upstream outage).
+  [sinks.{{ sink_name }}.buffer]
+  type      = "disk"
+  max_size  = 1073741824   # 1 GB
+  when_full = "block"      # back-pressure the transform; never drop data
+
+  # Adaptive concurrency lets Vector tune in-flight requests automatically.
+  [sinks.{{ sink_name }}.request]
+  concurrency = "adaptive"

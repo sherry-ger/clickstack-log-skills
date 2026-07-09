@@ -1,0 +1,55 @@
+{#
+  base_fluentbit_output.conf.j2
+  ───────────────────────────────────────────────────────────────────────────────
+  Purpose:
+    Generates a Fluent Bit [OUTPUT] section that writes to ClickHouse Cloud
+    over HTTPS using the HTTP output plugin with JSONEachRow format.
+
+  Note on Fluent Bit + ClickHouse:
+    Fluent Bit has no native ClickHouse output plugin. This uses the HTTP plugin
+    with ClickHouse's HTTP interface. Async inserts are strongly recommended to
+    avoid per-event HTTP round-trips.
+
+  Parameters:
+    output_name        (str)  e.g. "clickhouse_out"
+    match_tag          (str)  e.g. "nginx.*" or "*"
+    clickhouse_host    (str)  e.g. "abc123.us-east-1.aws.clickhouse.cloud"
+    clickhouse_port    (int)  default 8443
+    database           (str)  e.g. "logs"
+    table              (str)  e.g. "nginx_access"
+    clickhouse_user    (str)  the literal username value (use ${VAR} for env vars)
+    clickhouse_password (str) use ${VAR} syntax for env var expansion
+
+  Usage (Jinja2):
+    from jinja2 import Template
+    block = Template(open("base_fluentbit_output.conf.j2").read()).render(
+        output_name="clickhouse_out",
+        match_tag="nginx.*",
+        clickhouse_host="abc123.us-east-1.aws.clickhouse.cloud",
+        clickhouse_port=8443,
+        database="logs",
+        table="nginx_access",
+        clickhouse_user="${CLICKHOUSE_USER}",
+        clickhouse_password="${CLICKHOUSE_PASSWORD}",
+    )
+  ───────────────────────────────────────────────────────────────────────────────
+#}
+
+[OUTPUT]
+    Name              http
+    Match             {{ match_tag }}
+    Host              {{ clickhouse_host }}
+    Port              {{ clickhouse_port | default(8443) }}
+    TLS               On
+    TLS.Verify        On
+    URI               /?query=INSERT+INTO+{{ database }}.{{ table }}+FORMAT+JSONEachRow&async_insert=1&wait_for_async_insert=0
+    Format            json_stream
+    Json_date_key     Timestamp
+    Json_date_format  iso8601
+    HTTP_User         {{ clickhouse_user }}
+    HTTP_Passwd       {{ clickhouse_password }}
+    compress          gzip
+    # Buffer failed requests to disk and retry.
+    # Requires Fluent Bit 2.x+ with the storage layer enabled in [SERVICE].
+    storage.type      filesystem
+    Retry_Limit       False

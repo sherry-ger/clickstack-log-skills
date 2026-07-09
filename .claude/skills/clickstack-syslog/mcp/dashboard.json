@@ -1,0 +1,275 @@
+{
+  "_note": "FINALIZED against the real clickstack_save_dashboard schema (Task D2, 2026-07-08). Created live as dashboard id 6a4ed2ac73fd79008bd2c0a6 ('Syslog Overview'), all 16 tiles verified with clickstack_query_tile \u2014 first empty, then with real data after test inserts. Two tiles ('Top Attempted Usernames', 'Auth by User') needed a live regex fix: the original (?:Invalid user|for) alternation matched the bare word 'for' before reaching 'invalid user' on combined lines like 'Failed password for invalid user X from IP', returning empty extractions. Fixed to (?:for invalid user|[Ii]nvalid user|for), verified against all 4 real SSH log message shapes. Also discovered live: HyperDX alert evaluation uses FIXED clock-aligned 5-minute windows (e.g. 22:50:00-22:55:00), not a rolling last-5-minutes-from-now \u2014 test data must land entirely inside one such window to reliably cross a threshold, not just be 'recent'.",
+  "_hyperdx_limitations": [
+    "logs.syslog and its rollups are NOT registered ClickStack sources (see setup/data_source_registration.md), so every tile here is a raw-SQL tile (configType: \"sql\") using connectionId, not a builder tile.",
+    "Real displayType enum for SQL tiles is only line | stacked_bar | table | number | pie \u2014 no 'search'. 'Recent Critical/Error Logs' uses table.",
+    "SSH Auth tiles (attacker IP, target user, auth result) use regexpExtract/multiIf at query time against the raw logs.syslog table, per custom_table.sql \u2014 no dedicated schema columns, so these tiles cannot use the per-minute rollups (attacker_ip/target_user aren't rollup dimensions).",
+    "'Top Attacking IPs' / 'Top Attempted Usernames' / 'Auth by User' tiles are SSH-specific (appname = 'sshd' filter) \u2014 they will show empty for non-SSH syslog deployments. This is expected; the SSH Auth section is a sub-variant, not part of every syslog deployment."
+  ],
+  "name": "Syslog Overview",
+  "tags": [
+    "syslog"
+  ],
+  "tiles": [
+    {
+      "id": "6a4ed2ac73fd79008bd2c096",
+      "x": 0,
+      "y": 0,
+      "w": 4,
+      "h": 3,
+      "name": "Total Events",
+      "config": {
+        "configType": "sql",
+        "displayType": "number",
+        "connectionId": "<connectionId>",
+        "sqlTemplate": "SELECT sum(count) AS value FROM logs.syslog_events_per_min WHERE $__timeFilter(Timestamp)",
+        "numberFormat": {
+          "output": "number",
+          "thousandSeparated": true
+        }
+      }
+    },
+    {
+      "id": "6a4ed2ac73fd79008bd2c097",
+      "x": 4,
+      "y": 0,
+      "w": 4,
+      "h": 3,
+      "name": "Events / min",
+      "config": {
+        "configType": "sql",
+        "displayType": "number",
+        "connectionId": "<connectionId>",
+        "sqlTemplate": "SELECT round(sum(count) / (({endDateMilliseconds:Int64} - {startDateMilliseconds:Int64}) / 60000.0), 1) AS value FROM logs.syslog_events_per_min WHERE $__timeFilter(Timestamp)"
+      }
+    },
+    {
+      "id": "6a4ed2ac73fd79008bd2c098",
+      "x": 8,
+      "y": 0,
+      "w": 4,
+      "h": 3,
+      "name": "Error Rate %",
+      "_alert": "alert_error_rate in mcp/alerts.json",
+      "_description": "Percentage of events at severity_code <= 3 (EMERG/ALERT/CRIT/ERR).",
+      "config": {
+        "configType": "sql",
+        "displayType": "number",
+        "connectionId": "<connectionId>",
+        "sqlTemplate": "SELECT round(sumIf(count, severity_code <= 3) / sum(count) * 100, 2) AS value FROM logs.syslog_events_per_min WHERE $__timeFilter(Timestamp)",
+        "numberFormat": {
+          "output": "number",
+          "unit": " %"
+        }
+      }
+    },
+    {
+      "id": "6a4ed2ac73fd79008bd2c099",
+      "x": 12,
+      "y": 0,
+      "w": 4,
+      "h": 3,
+      "name": "Critical/Emergency Count",
+      "_description": "Events at severity_code <= 2 (EMERG/ALERT/CRIT) \u2014 the most severe tier.",
+      "config": {
+        "configType": "sql",
+        "displayType": "number",
+        "connectionId": "<connectionId>",
+        "sqlTemplate": "SELECT sumIf(count, severity_code <= 2) AS value FROM logs.syslog_events_per_min WHERE $__timeFilter(Timestamp)",
+        "numberFormat": {
+          "output": "number",
+          "thousandSeparated": true
+        }
+      }
+    },
+    {
+      "id": "6a4ed2ac73fd79008bd2c09a",
+      "x": 16,
+      "y": 0,
+      "w": 4,
+      "h": 3,
+      "name": "Unique Hosts",
+      "config": {
+        "configType": "sql",
+        "displayType": "number",
+        "connectionId": "<connectionId>",
+        "sqlTemplate": "SELECT uniq(hostname) AS value FROM logs.syslog WHERE $__timeFilter_ms(Timestamp)",
+        "numberFormat": {
+          "output": "number",
+          "thousandSeparated": true
+        }
+      }
+    },
+    {
+      "id": "6a4ed2ac73fd79008bd2c09b",
+      "x": 20,
+      "y": 0,
+      "w": 4,
+      "h": 3,
+      "name": "Unique Apps",
+      "config": {
+        "configType": "sql",
+        "displayType": "number",
+        "connectionId": "<connectionId>",
+        "sqlTemplate": "SELECT uniq(appname) AS value FROM logs.syslog WHERE $__timeFilter_ms(Timestamp)",
+        "numberFormat": {
+          "output": "number",
+          "thousandSeparated": true
+        }
+      }
+    },
+    {
+      "id": "6a4ed2ac73fd79008bd2c09c",
+      "x": 0,
+      "y": 3,
+      "w": 24,
+      "h": 5,
+      "name": "Events / min by Severity",
+      "_description": "Matches the Grafana reference dashboard's main severity-stacked count panel.",
+      "config": {
+        "configType": "sql",
+        "displayType": "stacked_bar",
+        "connectionId": "<connectionId>",
+        "sqlTemplate": "SELECT $__timeInterval(Timestamp) AS ts, sumIf(count, severity_code IN (0,1)) AS emergency_alert, sumIf(count, severity_code IN (2,3)) AS critical_error, sumIf(count, severity_code = 4) AS warning, sumIf(count, severity_code IN (5,6)) AS notice_info, sumIf(count, severity_code = 7) AS debug FROM logs.syslog_events_per_min WHERE $__timeFilter(Timestamp) GROUP BY ts ORDER BY ts LIMIT 1000",
+        "fillNulls": true
+      }
+    },
+    {
+      "id": "6a4ed2ac73fd79008bd2c09d",
+      "x": 0,
+      "y": 8,
+      "w": 12,
+      "h": 5,
+      "name": "Severity Distribution",
+      "config": {
+        "configType": "sql",
+        "displayType": "table",
+        "connectionId": "<connectionId>",
+        "sqlTemplate": "SELECT severity_code, sum(count) AS events FROM logs.syslog_events_per_min WHERE $__timeFilter(Timestamp) GROUP BY severity_code ORDER BY severity_code LIMIT 100"
+      }
+    },
+    {
+      "id": "6a4ed2ac73fd79008bd2c09e",
+      "x": 12,
+      "y": 8,
+      "w": 12,
+      "h": 5,
+      "name": "Top Hosts",
+      "config": {
+        "configType": "sql",
+        "displayType": "table",
+        "connectionId": "<connectionId>",
+        "sqlTemplate": "SELECT hostname, sum(count) AS total, sumIf(count, severity_code <= 3) AS errors FROM logs.syslog_by_host_per_min WHERE $__timeFilter(Timestamp) GROUP BY hostname ORDER BY total DESC LIMIT 20"
+      }
+    },
+    {
+      "id": "6a4ed2ac73fd79008bd2c09f",
+      "x": 0,
+      "y": 13,
+      "w": 12,
+      "h": 5,
+      "name": "Top Apps",
+      "config": {
+        "configType": "sql",
+        "displayType": "table",
+        "connectionId": "<connectionId>",
+        "sqlTemplate": "SELECT appname, sum(count) AS total, sumIf(count, severity_code <= 3) AS errors FROM logs.syslog_by_host_per_min WHERE $__timeFilter(Timestamp) GROUP BY appname ORDER BY total DESC LIMIT 20"
+      }
+    },
+    {
+      "id": "6a4ed2ac73fd79008bd2c0a0",
+      "x": 12,
+      "y": 13,
+      "w": 12,
+      "h": 5,
+      "name": "Recent Critical/Error Logs",
+      "config": {
+        "configType": "sql",
+        "displayType": "table",
+        "connectionId": "<connectionId>",
+        "sqlTemplate": "SELECT Timestamp, hostname, appname, severity_code, message FROM logs.syslog WHERE $__timeFilter_ms(Timestamp) AND severity_code <= 3 ORDER BY Timestamp DESC LIMIT 100"
+      }
+    },
+    {
+      "id": "6a4ed2ac73fd79008bd2c0a1",
+      "x": 0,
+      "y": 18,
+      "w": 12,
+      "h": 5,
+      "name": "Failed Logins / min",
+      "_section": "SSH Auth",
+      "_alert": "alert_ssh_brute_force in mcp/alerts.json",
+      "config": {
+        "configType": "sql",
+        "displayType": "line",
+        "connectionId": "<connectionId>",
+        "sqlTemplate": "SELECT $__timeInterval(Timestamp) AS ts, count() AS failed_logins FROM logs.syslog WHERE $__timeFilter_ms(Timestamp) AND appname = 'sshd' AND message LIKE '%Failed password%' GROUP BY ts ORDER BY ts LIMIT 1000",
+        "fillNulls": true
+      }
+    },
+    {
+      "id": "6a4ed2ac73fd79008bd2c0a2",
+      "x": 12,
+      "y": 18,
+      "w": 12,
+      "h": 5,
+      "name": "Auth Success vs Failure",
+      "_section": "SSH Auth",
+      "config": {
+        "configType": "sql",
+        "displayType": "stacked_bar",
+        "connectionId": "<connectionId>",
+        "sqlTemplate": "SELECT $__timeInterval(Timestamp) AS ts, countIf(message LIKE '%Accepted password%') AS success, countIf(message LIKE '%Failed password%') AS failure FROM logs.syslog WHERE $__timeFilter_ms(Timestamp) AND appname = 'sshd' GROUP BY ts ORDER BY ts LIMIT 1000",
+        "fillNulls": true
+      }
+    },
+    {
+      "id": "6a4ed2ac73fd79008bd2c0a3",
+      "x": 0,
+      "y": 23,
+      "w": 8,
+      "h": 5,
+      "name": "Top Attacking IPs",
+      "_section": "SSH Auth",
+      "config": {
+        "configType": "sql",
+        "displayType": "table",
+        "connectionId": "<connectionId>",
+        "sqlTemplate": "SELECT attacker_ip, count() AS attempts FROM (SELECT regexpExtract(message, 'from (\\\\d+\\\\.\\\\d+\\\\.\\\\d+\\\\.\\\\d+)', 1) AS attacker_ip FROM logs.syslog WHERE $__timeFilter_ms(Timestamp) AND appname = 'sshd' AND message LIKE '%Failed password%') WHERE attacker_ip != '' GROUP BY attacker_ip ORDER BY attempts DESC LIMIT 20"
+      }
+    },
+    {
+      "id": "6a4ed2ac73fd79008bd2c0a4",
+      "x": 8,
+      "y": 23,
+      "w": 8,
+      "h": 5,
+      "name": "Top Attempted Usernames",
+      "_section": "SSH Auth",
+      "_description": "Usernames probed by failed login attempts \u2014 typically nonexistent local accounts (\"New/Unknown Users\" in prompt_plan.md's naming).",
+      "config": {
+        "configType": "sql",
+        "displayType": "table",
+        "connectionId": "<connectionId>",
+        "sqlTemplate": "SELECT target_user, count() AS attempts FROM (SELECT regexpExtract(message, '(?:for invalid user|[Ii]nvalid user|for) (\\\\S+) from', 1) AS target_user FROM logs.syslog WHERE $__timeFilter_ms(Timestamp) AND appname = 'sshd' AND message LIKE '%Failed password%') WHERE target_user != '' GROUP BY target_user ORDER BY attempts DESC LIMIT 20"
+      }
+    },
+    {
+      "id": "6a4ed2ac73fd79008bd2c0a5",
+      "x": 16,
+      "y": 23,
+      "w": 8,
+      "h": 5,
+      "name": "Auth by User",
+      "_section": "SSH Auth",
+      "config": {
+        "configType": "sql",
+        "displayType": "table",
+        "connectionId": "<connectionId>",
+        "sqlTemplate": "SELECT target_user, countIf(auth_result = 'failure') AS failures, countIf(auth_result = 'success') AS successes FROM (SELECT multiIf(message LIKE '%Failed password%', regexpExtract(message, '(?:for invalid user|[Ii]nvalid user|for) (\\\\S+) from', 1), message LIKE '%Accepted password%', regexpExtract(message, 'for (\\\\S+) from', 1), '') AS target_user, multiIf(message LIKE '%Failed password%', 'failure', message LIKE '%Accepted password%', 'success', 'other') AS auth_result FROM logs.syslog WHERE $__timeFilter_ms(Timestamp) AND appname = 'sshd') WHERE target_user != '' GROUP BY target_user ORDER BY failures DESC LIMIT 20"
+      }
+    }
+  ],
+  "id": "6a4ed2ac73fd79008bd2c0a6",
+  "_final": true
+}

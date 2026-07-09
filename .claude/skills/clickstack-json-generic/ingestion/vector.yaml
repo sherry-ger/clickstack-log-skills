@@ -1,0 +1,204 @@
+# =============================================================================
+# vector.yaml — Generic NDJSON log ingestion for ClickStack (Path B)
+# =============================================================================
+#
+# THIS FILE IS A TEMPLATE, not a fixed config like nginx/apache/syslog's.
+# It's written against sample_logs/nginx_json_logs.txt's concrete shape:
+#   {"time": "17/May/2015:08:05:32 +0000", "remote_ip": "93.180.71.3",
+#    "remote_user": "-", "request": "GET /downloads/product_1 HTTP/1.1",
+#    "response": 304, "bytes": 0, "referrer": "-", "agent": "..."}
+# The lines marked "CUSTOMIZE" below are exactly what changes per deployment —
+# see SKILL.md's detection wizard for how those field names get decided from
+# YOUR actual sample data before this file is finalized and deployed.
+#
+# Install Vector:
+#   curl --proto '=https' --tlsv1.2 -sSf https://sh.vector.dev | bash
+#
+# Run:
+#   vector --config .claude/skills/clickstack-json-generic/ingestion/vector.yaml
+#
+# Test against the reference sample:
+#   JSON_LOG_PATH=sample_logs/nginx_json_logs.txt \
+#   vector --config .claude/skills/clickstack-json-generic/ingestion/vector.yaml
+#
+# Required environment variables:
+#   CLICKHOUSE_HOST      e.g. abc123.us-east-1.aws.clickhouse.cloud
+#   CLICKHOUSE_USER      e.g. default
+#   CLICKHOUSE_PASSWORD  your ClickHouse Cloud password
+#
+# Optional environment variables:
+#   JSON_LOG_PATH        default: /var/log/app/app.log
+#   JSON_SERVICE_NAME     default: "" — generic JSON rarely self-identifies a
+#                          service reliably; set this per deployment, same
+#                          pattern as nginx/apache's *_SERVICE_NAME env vars.
+#
+# UNTESTED — authored, not yet run against live ClickHouse Cloud. Field-name
+# CUSTOMIZE points below match the reference sample; adapt before deploying
+# against your own data.
+# =============================================================================
+
+data_dir: "/var/lib/vector"
+
+api:
+  enabled: true
+  address: "127.0.0.1:8690"
+
+# -----------------------------------------------------------------------------
+# SOURCE: tail the NDJSON log file.
+# -----------------------------------------------------------------------------
+sources:
+  json_logs:
+    type: file
+    include:
+      - "${JSON_LOG_PATH:-/var/log/app/app.log}"
+    read_from: "beginning"
+    fingerprint:
+      strategy: "checksum"
+
+# -----------------------------------------------------------------------------
+# TRANSFORM: parse, map detected fields, derive defaults.
+# -----------------------------------------------------------------------------
+transforms:
+  parse:
+    type: remap
+    inputs: ["json_logs"]
+    drop_on_abort: false
+    source: |
+      # 1. Preserve the original line BEFORE any modification.
+      .Body = string!(.message)
+
+      # 2. Parse the JSON line. On failure, route to the dead letter sink —
+      #    same pattern as nginx/apache's parse-failure handling.
+      parsed, err = parse_json(.message)
+      if err != null {
+        log("json-generic parse error: " + string!(err), level: "warn")
+        abort
+      }
+
+      # 3. CUSTOMIZE — Timestamp field. Reference sample uses "time" in nginx's
+      #    combined-log timestamp format. Common alternatives to check for:
+      #    "timestamp", "@timestamp" (ISO 8601 — use parse_timestamp with
+      #    format "%+" or omit format for auto-detect), "ts" (often epoch
+      #    seconds or millis — use from_unix_timestamp).
+      .Timestamp = parse_timestamp(parsed.time, format: "%d/%b/%Y:%H:%M:%S %z") ?? now()
+
+      # 4. CUSTOMIZE — Severity field. Reference sample has none, so every row
+      #    defaults to INFO/9 (matches the schema column default). If your
+      #    data has a "level"/"severity"/"loglevel" field, map it here instead,
+      #    e.g.:
+      #      .SeverityText = upcase!(to_string(parsed.level) ?? "INFO")
+      #      .SeverityNumber = <derive from your logger's numeric/string scale>
+      .SeverityText = "INFO"
+      .SeverityNumber = 9
+
+      # 5. CUSTOMIZE — ServiceName. Reference sample has no service field —
+      #    set a static value via env var, same pattern as nginx/apache.
+      #    If your data has "service"/"app"/"logger", map it instead:
+      #      .ServiceName = to_string(parsed.service) ?? "${JSON_SERVICE_NAME:-}"
+      .ServiceName = "${JSON_SERVICE_NAME:-}"
+
+      # 6. CUSTOMIZE (optional) — trace correlation. Only set if your logs
+      #    include a trace/span ID (common field names: trace_id, traceId,
+      #    "trace.id", dd.trace_id for Datadog-instrumented apps). Left empty
+      #    by default since the reference sample has none.
+      .TraceId = ""
+      .SpanId = ""
+      .TraceFlags = 0
+
+      # 7. Store the FULL parsed object in LogAttributes, including fields
+      #    already extracted above (Timestamp/Severity/ServiceName) —
+      #    accepting minor duplication rather than deleting keys post-parse.
+      #    See schema/custom_table.sql header for why.
+      .LogAttributes = parsed
+
+      # 8. Cleanup.
+      del(.message)
+      del(.source_type)
+      del(.file)
+
+  dead_letter_format:
+    type: remap
+    inputs: ["parse.dropped"]
+    source: |
+      body = string(.Body) ?? string!(.message)
+      . = { "timestamp": now(), "body": body }
+
+  parse_error_counter:
+    type: log_to_metric
+    inputs: ["parse.dropped"]
+    metrics:
+      - type: counter
+        field: body
+        name: json_generic_parse_errors_total
+        namespace: clickstack
+
+# -----------------------------------------------------------------------------
+# SINK: ClickHouse Cloud — successful events
+# -----------------------------------------------------------------------------
+sinks:
+  clickhouse_cloud:
+    type: clickhouse
+    inputs: ["parse"]
+    endpoint: "https://${CLICKHOUSE_HOST}:8443"
+    database: "logs"
+    table: "json_generic"
+    skip_unknown_fields: true
+    date_time_best_effort: true
+    compression: "gzip"
+
+    auth:
+      strategy: "basic"
+      user: "${CLICKHOUSE_USER}"
+      password: "${CLICKHOUSE_PASSWORD}"
+
+    batch:
+      max_bytes: 10485760
+      timeout_secs: 5
+
+    buffer:
+      type: "disk"
+      max_size: 1073741824
+      when_full: "block"
+
+    request:
+      concurrency: "adaptive"
+
+  dead_letter_file:
+    type: file
+    inputs: ["dead_letter_format"]
+    path: "/var/log/vector/json_generic_dead_letter_%Y-%m-%d.log"
+    encoding:
+      codec: json
+
+
+# =============================================================================
+# CONTAINER-LOG DOUBLE-ENCODING VARIANT (commented out)
+# =============================================================================
+# Docker's json-file driver and Kubernetes both wrap application log lines in
+# an envelope: {"log": "...", "stream": "stdout", "time": "..."}. If your app
+# ALSO emits JSON, the "log" field is a JSON STRING containing another JSON
+# document — a second parse pass is required, or you'll ingest the app's
+# entire log line as one opaque string in LogAttributes.log instead of
+# structured fields. This is a very common real-world gotcha, not an edge case
+# — check for it before assuming your data is single-encoded.
+#
+# transforms:
+#   parse_envelope:
+#     type: remap
+#     inputs: ["json_logs"]
+#     source: |
+#       envelope, err = parse_json(.message)
+#       if err != null { log("envelope parse error: " + string!(err), level: "warn"); abort }
+#       .Body = string!(envelope.log)
+#       inner, err2 = parse_json(string!(envelope.log))
+#       if err2 != null {
+#         # App didn't emit JSON inside the envelope — store the raw line as-is.
+#         .LogAttributes = { "stream": envelope.stream }
+#         .SeverityText = "INFO"; .SeverityNumber = 9
+#       } else {
+#         .LogAttributes = inner
+#         # ... apply the same CUSTOMIZE steps 3-6 above against `inner`
+#         #     instead of `parsed`, e.g. .Timestamp = parse_timestamp(inner.time, ...)
+#       }
+#       .ServiceName = "${JSON_SERVICE_NAME:-}"
+#       del(.message); del(.source_type); del(.file)

@@ -1,0 +1,163 @@
+# =============================================================================
+# vector.yaml — Wire-protocol syslog ingestion for ClickStack (Path B)
+# =============================================================================
+#
+# For the SSH Auth sub-variant (tailing /var/log/auth.log directly, no network
+# listener, no <PRI> prefix), use vector-ssh-auth.yaml instead — different
+# source type entirely, not a variant of this file.
+#
+# Install Vector:
+#   curl --proto '=https' --tlsv1.2 -sSf https://sh.vector.dev | bash
+#
+# Run:
+#   vector --config .claude/skills/clickstack-syslog/ingestion/vector.yaml
+#
+# Required environment variables:
+#   CLICKHOUSE_HOST      e.g. abc123.us-east-1.aws.clickhouse.cloud
+#   CLICKHOUSE_USER      e.g. default
+#   CLICKHOUSE_PASSWORD  your ClickHouse Cloud password
+#
+# Optional environment variables:
+#   SYSLOG_LISTEN_ADDR   default: 0.0.0.0:6514  (TCP; use SYSLOG_MODE=udp for UDP)
+#   SYSLOG_MODE          default: tcp  (tcp | udp)
+#   SYSLOG_SERVICE_NAME  default: syslog  (ServiceName column in HyperDX)
+#
+# Point your senders at this host:port. rsyslog example (/etc/rsyslog.d/50-clickstack.conf):
+#   *.* @@<this-host>:6514   # @@ = TCP, @ = UDP
+#
+# UNTESTED — authored, not yet run against a live syslog sender or ClickHouse
+# Cloud. Vector's `syslog` source field names below are per Vector's documented
+# RFC 3164/5424 parser output (severity/facility/hostname/appname/procid/msgid/
+# message/structured_data) — verify against your installed Vector version
+# before relying on this in production. The VRL below uses `??` fallbacks
+# throughout specifically because of this uncertainty.
+# =============================================================================
+
+data_dir: "/var/lib/vector"
+
+api:
+  enabled: true
+  address: "127.0.0.1:8688"
+
+# -----------------------------------------------------------------------------
+# SOURCE: native syslog listener (RFC 3164 + RFC 5424 auto-detected).
+# -----------------------------------------------------------------------------
+sources:
+  syslog_in:
+    type: syslog
+    mode: "${SYSLOG_MODE:-tcp}"
+    address: "${SYSLOG_LISTEN_ADDR:-0.0.0.0:6514}"
+
+# -----------------------------------------------------------------------------
+# TRANSFORM: map Vector's parsed syslog fields → schema column names.
+# -----------------------------------------------------------------------------
+transforms:
+  parse:
+    type: remap
+    inputs: ["syslog_in"]
+    drop_on_abort: false
+    source: |
+      # 1. Vector's syslog source does not guarantee a single "raw line" field
+      #    once parsed — reconstruct a Body approximation from the parsed parts.
+      #    This is the parsed-and-reassembled line, not necessarily byte-identical
+      #    to the original wire message (e.g. whitespace normalization).
+      .hostname = to_string(.hostname) ?? ""
+      .appname  = to_string(.appname) ?? ""
+      .procid   = to_string(.procid) ?? ""
+      .msgid    = to_string(.msgid) ?? ""
+      .message  = to_string(.message) ?? ""
+      .Body = join!([.hostname, " ", .appname,
+                     if .procid != "" { "[" + .procid + "]" } else { "" },
+                     ": ", .message])
+
+      # 2. Facility: Vector exposes this as a lowercase keyword (e.g. "auth", "daemon").
+      .facility = to_string(.facility) ?? ""
+      facility_map = {
+        "kern": 0, "user": 1, "mail": 2, "daemon": 3, "auth": 4, "syslog": 5,
+        "lpr": 6, "news": 7, "uucp": 8, "cron": 9, "authpriv": 10, "ftp": 11,
+        "ntp": 12, "security": 13, "console": 14, "solaris-cron": 15,
+        "local0": 16, "local1": 17, "local2": 18, "local3": 19,
+        "local4": 20, "local5": 21, "local6": 22, "local7": 23
+      }
+      .facility_code = to_int(get(facility_map, [.facility]) ?? 0) ?? 0
+
+      # 3. Severity: Vector exposes this as a lowercase keyword (e.g. "err", "warning").
+      #    Map RFC 5424 Table 2 keywords -> numeric 0-7 code.
+      severity_str = to_string(.severity) ?? "info"
+      severity_map = {
+        "emerg": 0, "alert": 1, "crit": 2, "err": 3, "error": 3,
+        "warning": 4, "warn": 4, "notice": 5, "info": 6, "debug": 7
+      }
+      .severity_code = to_int(get(severity_map, [severity_str]) ?? 6) ?? 6
+      .priority = (.facility_code * 8) + .severity_code
+
+      # 4. SeverityText/SeverityNumber derived from severity_code — see
+      #    common/COMMON.md §4 / custom_table.sql for the full mapping.
+      .SeverityText = if .severity_code <= 1 { "FATAL" }
+        else if .severity_code <= 3 { "ERROR" }
+        else if .severity_code == 4 { "WARN" }
+        else if .severity_code <= 6 { "INFO" }
+        else { "DEBUG" }
+      .SeverityNumber = if .severity_code <= 1 { 21 }
+        else if .severity_code <= 3 { 17 }
+        else if .severity_code == 4 { 13 }
+        else if .severity_code <= 6 { 9 }
+        else { 5 }
+
+      # 5. structured_data: RFC 5424 only. Vector nests this as a map; encode
+      #    as a raw string for the `structured_data` column, empty for RFC 3164.
+      sd = get(., ["structured_data"]) ?? {}
+      .structured_data = if is_object(sd) && length(object!(sd)) > 0 {
+        encode_json(sd)
+      } else { "" }
+
+      # 6. Service identity — shown in HyperDX service grouping.
+      .ServiceName = "${SYSLOG_SERVICE_NAME:-syslog}"
+
+      # 7. Overflow attributes map — unused for wire-protocol syslog (all
+      #    fields have dedicated columns).
+      .LogAttributes = {}
+
+      # 8. Remove Vector-internal / already-consumed fields.
+      del(.source_type)
+      del(.severity)
+      del(.version)
+
+  # Ensure Timestamp exists even if the sender omitted it (rare, malformed senders).
+  timestamp_fallback:
+    type: remap
+    inputs: ["parse"]
+    source: |
+      .Timestamp = .timestamp ?? now()
+      del(.timestamp)
+
+# -----------------------------------------------------------------------------
+# SINK: ClickHouse Cloud
+# -----------------------------------------------------------------------------
+sinks:
+  clickhouse_cloud:
+    type: clickhouse
+    inputs: ["timestamp_fallback"]
+    endpoint: "https://${CLICKHOUSE_HOST}:8443"
+    database: "logs"
+    table: "syslog"
+    skip_unknown_fields: true
+    date_time_best_effort: true
+    compression: "gzip"
+
+    auth:
+      strategy: "basic"
+      user: "${CLICKHOUSE_USER}"
+      password: "${CLICKHOUSE_PASSWORD}"
+
+    batch:
+      max_bytes: 10485760
+      timeout_secs: 5
+
+    buffer:
+      type: "disk"
+      max_size: 1073741824
+      when_full: "block"
+
+    request:
+      concurrency: "adaptive"

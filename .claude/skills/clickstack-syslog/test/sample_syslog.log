@@ -1,0 +1,39 @@
+# =============================================================================
+# sample_syslog.log — Reference wire-protocol syslog lines (RFC 3164, with <PRI>)
+# =============================================================================
+# Unlike sample_access.log-style fixtures (nginx/apache), this is NOT something
+# vector.yaml's `syslog` source tails as a file — it's a network listener, not
+# a file source. Replay these lines over the wire instead, e.g.:
+#
+#   grep -v '^#' sample_syslog.log | while IFS= read -r line; do
+#     printf '%s\n' "$line" | nc -q0 localhost 6514
+#     sleep 0.2
+#   done
+#
+# Or with `logger` for a single line (adjust -P for your listener's port):
+#   logger -n localhost -P 6514 -T -p daemon.warning "test message"
+#
+# PRI = facility*8 + severity. Decoded below for reference:
+#   <3>   kern.err        <28>  daemon.warning   <37>  auth.notice
+#   <78>  cron.info       <10>  user.crit        <135> local0.debug
+# =============================================================================
+<3>Dec 10 06:00:01 web01 kernel: TCP: request_sock_TCP: Possible SYN flooding on port 443
+<28>Dec 10 06:00:15 web01 systemd[1]: nginx.service: Main process exited, code=killed, status=9/KILL
+<37>Dec 10 06:00:22 web01 sshd[10234]: Accepted password for deploy from 10.0.1.5 port 51322 ssh2
+<78>Dec 10 06:00:30 web01 cron[512]: (root) CMD (/usr/local/bin/backup.sh)
+<10>Dec 10 06:00:45 db01 kernel: Out of memory: Kill process 4821 (mysqld) score 812
+<135>Dec 10 06:01:02 web02 myapp[3301]: debug: cache miss for key user:4821
+<37>Dec 10 06:01:10 web02 sshd[10250]: Failed password for invalid user admin from 203.0.113.44 port 41022 ssh2
+<28>Dec 10 06:01:33 db01 systemd[1]: postgresql.service: Scheduled restart job, restart counter is at 3
+<78>Dec 10 06:01:50 web01 cron[513]: (www-data) CMD (/usr/bin/php /var/www/cron.php)
+<3>Dec 10 06:02:05 db01 kernel: EXT4-fs error (device sda1): ext4_find_entry:1436: inode #131074
+<37>Dec 10 06:02:12 web02 sshd[10260]: Accepted password for alice from 10.0.1.9 port 52011 ssh2
+<10>Dec 10 06:02:40 web01 myapp[3302]: critical: database connection pool exhausted
+<78>Dec 10 06:03:00 db01 cron[600]: (postgres) CMD (/usr/local/bin/vacuum.sh)
+<28>Dec 10 06:03:15 web02 systemd[1]: docker.service: Failed with result 'exit-code'.
+<135>Dec 10 06:03:30 web01 myapp[3301]: debug: request completed in 42ms
+<37>Dec 10 06:03:45 web02 sshd[10271]: Failed password for root from 198.51.100.22 port 33210 ssh2
+<3>Dec 10 06:04:00 web01 kernel: TCP: request_sock_TCP: Possible SYN flooding on port 443
+<78>Dec 10 06:04:20 db01 cron[601]: (root) CMD (/usr/local/bin/healthcheck.sh)
+<10>Dec 10 06:04:50 web02 myapp[3303]: critical: unhandled exception in worker pool
+<37>Dec 10 06:05:00 web01 sshd[10280]: Accepted password for deploy from 10.0.1.5 port 51400 ssh2

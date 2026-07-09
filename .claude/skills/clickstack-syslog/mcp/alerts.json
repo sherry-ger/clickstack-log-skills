@@ -1,0 +1,43 @@
+{
+  "_final": true,
+  "_note": "FINALIZED against the real clickstack_save_alert schema (Task D2, 2026-07-08). Both alerts created live and CONFIRMED FIRING with real test data: Error Rate hit ALERT state (14.29% > 5% threshold) at the 22:50:00 tick; SSH Brute-Force hit ALERT state (94 > 50 threshold) at the 22:55:00 tick. Both confirmed delivered to Slack by the user. Wired to the same webhook destination used by nginx/apache (webhookId 6a4d9cf46aea0c59da03fcb2).",
+  "_alert_timing_discovery": "HyperDX alert evaluation uses FIXED clock-aligned windows (e.g. 22:50:00-22:55:00), not a rolling last-N-minutes-from-now. Test data spread across a boundary (e.g. 22:41-22:46) gets split between two fixed windows and may not cross a threshold in either one individually, even though the total across both would. To reliably trigger a threshold alert with test data, cluster it entirely within one fixed window relative to the current wall-clock tick, not just 'recently'.",
+
+  "alerts": [
+    {
+      "id": "6a4ed2d82529ed91cad359c5",
+      "name": "Syslog — High Error Rate",
+      "_tile": "Error Rate % — tileId 6a4ed2ac73fd79008bd2c098 in mcp/dashboard.json",
+      "_description": "Fires when more than 5% of all syslog events are severity_code <= 3 (EMERG/ALERT/CRIT/ERR) in any 5-minute window.",
+      "source": "tile",
+      "dashboardId": "6a4ed2ac73fd79008bd2c0a6",
+      "tileId": "6a4ed2ac73fd79008bd2c098",
+      "threshold": 5,
+      "thresholdType": "above",
+      "interval": "5m",
+      "channel": {
+        "type": "webhook",
+        "webhookId": "6a4d9cf46aea0c59da03fcb2"
+      },
+      "message": "Syslog error rate exceeded 5% in the last 5 minutes. Check 'Recent Critical/Error Logs' and 'Top Hosts' for root cause."
+    },
+
+    {
+      "id": "6a4ed2d973fd79008bd2c138",
+      "name": "Syslog — SSH Brute-Force Spike",
+      "_tile": "Failed Logins / min — tileId 6a4ed2ac73fd79008bd2c0a1 in mcp/dashboard.json",
+      "_description": "Fires when more than 50 failed SSH login attempts (across all hosts) occur in any 5-minute window. Per prompt_plan.md D2's original per-host threshold (>50 failed logins per host in 5 min) — simplified to an aggregate across hosts here since a single alert tile evaluates one scalar series, not a per-group breakdown (same constraint as nginx/apache's aggregate-only alerts). For a per-host brute-force alert, create one alert per host manually, or watch 'Top Attacking IPs' during an active spike.",
+      "source": "tile",
+      "dashboardId": "6a4ed2ac73fd79008bd2c0a6",
+      "tileId": "6a4ed2ac73fd79008bd2c0a1",
+      "threshold": 50,
+      "thresholdType": "above",
+      "interval": "5m",
+      "channel": {
+        "type": "webhook",
+        "webhookId": "6a4d9cf46aea0c59da03fcb2"
+      },
+      "message": "SSH brute-force spike detected: more than 50 failed login attempts in the last 5 minutes. Check 'Top Attacking IPs' and 'Top Attempted Usernames' for details."
+    }
+  ]
+}

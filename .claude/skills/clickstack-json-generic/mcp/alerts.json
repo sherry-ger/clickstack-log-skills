@@ -1,0 +1,26 @@
+{
+  "_final": true,
+  "_note": "FINALIZED against the real clickstack_save_alert schema (Task D3, 2026-07-08). Created live, then CONFIRMED FIRING with real test data: state went to ALERT (60.61% > 5% threshold) at the 23:45:00 evaluation tick, delivered to Slack. LIVE BUG FOUND AND FIXED: the draft pointed this alert's tileId at 'Events by Severity' (a multi-series stacked_bar tile with fatal/error/warn/info/debug columns — no single percentage value, not a valid alert target). Fixed by adding a real 'Error Rate %' number tile to mcp/dashboard.json and repointing tileId at it — same pattern nginx/apache/syslog's alerts already used correctly from the start; this skill's draft missed it because the dashboard itself was under-scoped (6 tiles, no dedicated Error Rate % scalar). Wired to the same webhook destination used by every other skill (webhookId 6a4d9cf46aea0c59da03fcb2).",
+  "_alert_timing_note": "Same fixed-clock-window behavior discovered during syslog's validation applies here — evaluation windows are clock-aligned (e.g. 23:40:00-23:45:00), not rolling last-5-minutes-from-now. Test data was clustered at a single timestamp (now64(9)) rather than spread across several minutes specifically to land entirely inside one window and avoid the syslog issue of a spike splitting across two windows and never crossing threshold in either.",
+
+  "alerts": [
+    {
+      "id": "6a4ee01fbda5f7af57f4da9e",
+      "name": "JSON Generic — High Error Rate",
+      "_tile": "Error Rate % — tileId 6a4ee06573fd79008bd2dd95 in mcp/dashboard.json",
+      "_dependency": "Only meaningful if a real severity/level field was mapped during ingestion setup. Fires on 0 forever otherwise — tell the user this before offering to create it, and skip if they declined severity mapping.",
+      "_description": "Fires when more than 5% of events are ERROR or FATAL severity in any 5-minute window.",
+      "source": "tile",
+      "dashboardId": "6a4ee00273fd79008bd2dc46",
+      "tileId": "6a4ee06573fd79008bd2dd95",
+      "threshold": 5,
+      "thresholdType": "above",
+      "interval": "5m",
+      "channel": {
+        "type": "webhook",
+        "webhookId": "6a4d9cf46aea0c59da03fcb2"
+      },
+      "message": "JSON generic log error rate exceeded 5% in the last 5 minutes. Check 'Recent Logs' filtered to SeverityText IN ('ERROR','FATAL') for root cause."
+    }
+  ]
+}
