@@ -162,9 +162,7 @@ don't assume this is permanent.
 **Webhooks: an unbuilt feature** 
 
 **Impact:** without automated source registration, every `clickstack-*` skill run ends with
-a manual, easy-to-forget UI step before HyperDX Search actually shows anything — this
-undercuts the "point at your logs and it works" goal these skills are meant to deliver.
-Treat it as a real gap when reporting skill status, not a minor rough edge.
+a manual, easy-to-forget UI step before HyperDX Search actually shows anything.
 
 Dashboards and alerts do have a working REST API here (mirroring what
 `clickstack_save_dashboard`/`clickstack_save_alert` already do via MCP) — not needed for
