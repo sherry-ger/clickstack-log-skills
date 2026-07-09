@@ -31,22 +31,22 @@ looks like a bug in the managed ClickStack API, not an intentional limitation
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│                      Claude Code + Skills                    │
-│                                                              │
-│  ┌──────────────┐    ┌─────────────────────┐                │
-│  │ mcp-clickhouse│    │ ClickStack MCP      │                │
-│  │              │    │ (clickstack_*)      │                │
-│  │ • run_query  │    │ • clickstack_       │                │
-│  │ • list_dbs   │    │   save_dashboard    │                │
-│  │ • list_tables│    │ • clickstack_       │                │
-│  └──────┬───────┘    │   save_alert        │                │
+│                      Claude Code + Skills                   │
+│                                                             │
+│  ┌─────────────-─┐   ┌─────────────────────┐                │
+│  │ mcp-clickhouse│   │ ClickStack MCP      │                │
+│  │               │   │ (clickstack_*)      │                │
+│  │ • run_query   │   │ • clickstack_       │                │
+│  │ • list_dbs    │   │   save_dashboard    │                │
+│  │ • list_tables │   │ • clickstack_       │                │
+│  └──────┬───────-┘   │   save_alert        │                │
 │         │            │ • clickstack_       │                │
 │         │            │   list_sources      │                │
 │         │            │ • clickstack_search │                │
 │         │            │ • clickstack_       │                │
 │         │            │   query_tile        │                │
 │         │            └────────┬────────────┘                │
-└─────────┼─────────────────────┼──────────────────────────────┘
+└─────────┼─────────────────────┼─────────────────────────────┘
           │                     │
           ▼                     ▼
 ┌──────────────────┐  ┌──────────────────┐
@@ -61,13 +61,13 @@ looks like a bug in the managed ClickStack API, not an intentional limitation
          │  Direct insert (HTTPS :8443)
          │
 ┌────────┴──────────────────────────────────┐
-│          Ingestion Layer                   │
-│                                            │
-│  ┌────────┐  ┌───────────┐  ┌──────────┐ │
-│  │ Vector │  │ Fluent Bit│  │ Fluentd  │ │
-│  └────────┘  └───────────┘  └──────────┘ │
-│          (user-deployed)                   │
-└────────────────────────────────────────────┘
+│          Ingestion Layer                  │
+│                                           │
+│  ┌────────┐  ┌───────────┐  ┌──────────┐  │
+│  │ Vector │  │ Fluent Bit│  │ Fluentd  │  │
+│  └────────┘  └───────────┘  └──────────┘  │
+│          (user-deployed)                  │
+└───────────────────────────────────────────┘
 ```
 
 Each skill picks between two schema strategies depending on the log type:

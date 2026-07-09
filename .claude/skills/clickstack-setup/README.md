@@ -111,22 +111,12 @@ There are **two different products** with similarly-named API docs, easy to conf
   spec directly (`https://api.clickhouse.cloud/v1`, ground truth, not a docs-page summary):
   `.../clickstack/sources` supports **`GET` only** today. No `POST`.
 
-**This looks like a bug or rollout gap specific to the managed offering, not an intentional
-limitation** — self-hosted HyperDX proves the underlying capability exists in the product;
-managed ClickStack's own docs page (`https://clickhouse.com/docs/clickstack/api-reference`)
-even documents a `createSource` operation, it just doesn't work when called. Revisit this
+**This looks like a bug not an intentional limitation** — ClickStack's docs page (`https://clickhouse.com/docs/clickstack/api-reference`) documents a `createSource` operation, it just doesn't work when called. Revisit this
 periodically rather than assuming it'll never work.
 
-**Webhooks are a different story — that one really does look like an unbuilt feature, not a
-managed-only bug.** Even the self-hosted HyperDX spec (which has full source CRUD) only has
-`GET /api/v2/webhooks` — no create/update/delete endpoint exists anywhere in the product,
-self-hosted or managed.
+**Webhooks are a different story — that one really does look like an unbuilt feature.
 
-**Impact — this is a real gap for these skills, not a minor rough edge.** The whole point of
-a `clickstack-*` skill is "point at your logs and it works" — without automated source
-registration, every skill run ends with a manual, easy-to-forget UI step before Search
-actually shows anything, which undercuts that promise. Don't undersell this when reporting
-skill status to the user. Current mitigation, until the API is fixed:
+**Important - Workaround** Current mitigation, until the `createSource` API is fixed:
 
 1. ClickHouse Cloud console → your service → the ClickStack/HyperDX tab
 2. **Team Settings → Sources** (or **Data Sources**) → **Add Source**

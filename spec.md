@@ -4,8 +4,6 @@
 
 Build a library of **real Claude Code skills** (each a directory under `.claude/skills/` with a `SKILL.md` carrying YAML frontmatter) that automate end-to-end log ingestion into ClickStack Cloud. Each skill covers a specific log type (Nginx, Apache, syslog, PostgreSQL, etc.) and produces: table schemas, materialized views, ingestion tool configs, HyperDX dashboards, and alerts — all executable via MCP.
 
-> **MCP correction (2026-06-22):** The ClickStack MCP server exposes `clickstack_*` tools (not `hyperdx_*` as earlier drafts assumed), and **alerts are first-class** (`clickstack_save_alert`), not dashboard-attached-only. Tool names and the alert model throughout this document reflect the live MCP surface documented at https://github.com/hyperdxio/hyperdx/blob/main/MCP.md.
-
 ## Target Environment
 
 - **ClickHouse Cloud** — managed ClickHouse instance (HTTPS on port 8443, requires TLS)
@@ -19,15 +17,15 @@ Build a library of **real Claude Code skills** (each a directory under `.claude/
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│                      Claude Code + Skills                    │
-│                                                              │
-│  ┌──────────────┐    ┌─────────────────────┐                │
-│  │ mcp-clickhouse│    │ ClickStack MCP      │                │
-│  │              │    │ (clickstack_*)      │                │
-│  │ • run_query  │    │ • clickstack_       │                │
-│  │ • list_dbs   │    │   timeseries        │                │
-│  │ • list_tables│    │ • clickstack_       │                │
-│  └──────┬───────┘    │   save_dashboard    │                │
+│                      Claude Code + Skills                   │
+│                                                             │
+│  ┌───────────-───┐   ┌─────────────────────┐                │
+│  │ mcp-clickhouse│   │ ClickStack MCP      │                │
+│  │               │   │ (clickstack_*)      │                │
+│  │ • run_query   │   │ • clickstack_       │                │
+│  │ • list_dbs    │   │   timeseries        │                │
+│  │ • list_tables │   │ • clickstack_       │                │
+│  └──────┬────-───┘   │   save_dashboard    │                │
 │         │            │ • clickstack_       │                │
 │         │            │   save_alert        │                │
 │         │            │ • clickstack_       │                │
@@ -36,7 +34,7 @@ Build a library of **real Claude Code skills** (each a directory under `.claude/
 │         │            │ • clickstack_       │                │
 │         │            │   query_tile        │                │
 │         │            └────────┬────────────┘                │
-└─────────┼─────────────────────┼──────────────────────────────┘
+└─────────┼─────────────────────┼─────────────────────────────┘
           │                     │
           ▼                     ▼
 ┌──────────────────┐  ┌──────────────────┐
@@ -51,13 +49,13 @@ Build a library of **real Claude Code skills** (each a directory under `.claude/
          │  Direct insert (HTTPS :8443)
          │
 ┌────────┴──────────────────────────────────┐
-│          Ingestion Layer                   │
-│                                            │
-│  ┌────────┐  ┌───────────┐  ┌──────────┐ │
-│  │ Vector │  │ Fluent Bit│  │ Fluentd  │ │
-│  └────────┘  └───────────┘  └──────────┘ │
-│          (user-deployed)                   │
-└────────────────────────────────────────────┘
+│          Ingestion Layer                  │
+│                                           │
+│  ┌────────┐  ┌───────────┐  ┌──────────┐  │
+│  │ Vector │  │ Fluent Bit│  │ Fluentd  │  │
+│  └────────┘  └───────────┘  └──────────┘  │
+│          (user-deployed)                  │
+└───────────────────────────────────────────┘
 ```
 
 ## MCP Server Details
@@ -93,21 +91,15 @@ CLICKHOUSE_SEND_RECEIVE_TIMEOUT=120
 ClickHouse Cloud's own hosted proxy, not a self-hosted HyperDX instance.
 
 **Endpoint:** `https://mcp.clickhouse.cloud/clickstack`
+
 **Transport:** HTTP
+
 **Auth:** OAuth 2.0 (completed via `/mcp` in Claude Code), identified by a
 `x-service-id` header pointing at the ClickHouse Cloud service — no Personal
 API Key needed for the MCP connection itself.
+
 **Reference:** https://clickhouse.com/blog/announcing-managed-clickstack-mcp-server
 
-> Superseded: earlier drafts assumed a self-hosted HyperDX MCP at
-> `<CLICKSTACK_URL>/api/mcp` with Bearer-token auth (per
-> https://github.com/hyperdxio/hyperdx/blob/main/MCP.md). That path may still
-> work for self-hosted ClickStack, but this project's live environment uses
-> the managed proxy above — see `.claude/skills/clickstack-setup/SKILL.md`
-> Step 2b for the exact `claude mcp add` command.
->
-> All tools are prefixed `clickstack_`. Parameter JSON shapes are now
-> documented from live verification in `setup/mcp_tool_schemas.md` (Task B2).
 
 **Sources & schema:**
 | Tool | Purpose in this project |
@@ -143,24 +135,13 @@ API Key needed for the MCP connection itself.
 | `clickstack_get_saved_search` | List or get a saved search |
 
 **Connection via Claude Code:** see `.claude/skills/clickstack-setup/SKILL.md` Step 2b for
-the current, correct managed-MCP command (OAuth + `x-service-id`, not a Bearer token — the
-block previously shown here was the superseded self-hosted command noted above and has been
-removed to avoid contradicting it).
+the current, correct managed-MCP command (OAuth + `x-service-id`)
 
 ### ClickStack REST API — two different specs, don't confuse them
 
-**Investigated 2026-07-08** (see `prompt_plan.md` for the full story) — this project uses
-**managed ClickStack** (via the `clickstack` MCP at `mcp.clickhouse.cloud/clickstack`),
-which is a different deployment from **self-hosted HyperDX**, and the two have different
-REST API surfaces documented under similarly-named pages. Do not mix them up:
+**Investigated 2026-07-08** — this project uses **managed ClickStack** (via the `clickstack` 
+MCP at `mcp.clickhouse.cloud/clickstack`)
 
-- **https://clickhouse.com/docs/clickstack/api-reference** documents **self-hosted HyperDX's**
-  own open-source API (its "Download OpenAPI spec" link points to
-  `raw.githubusercontent.com/hyperdxio/hyperdx/.../openapi.json`, and its base server URL is
-  literally a placeholder, "Your HyperDX instance"). This spec shows full CRUD
-  (`GET`/`POST`/`PUT`/`DELETE`) on **sources**, but only `GET` on **webhooks** — no create
-  endpoint for webhooks exists even here. **This spec does not apply to us** — we don't run
-  self-hosted HyperDX — but it's useful as a reference for what the product is capable of.
 - **The real API for managed ClickStack** is part of the general ClickHouse Cloud OpenAPI spec,
   downloaded and parsed directly (ground truth, not a page summary) from
   `https://api.clickhouse.cloud/v1` (auth: standard ClickHouse Cloud personal API key, HTTP
@@ -174,14 +155,11 @@ REST API surfaces documented under similarly-named pages. Do not mix them up:
 | `dashboards`, `dashboards/{id}` | GET, POST, PUT, DELETE |
 | `alerts`, `alerts/{id}` | GET, POST, PUT, DELETE |
 
-**Sources: likely a bug/rollout gap, not by design.** `POST /api/v2/sources` doesn't work
-against managed ClickStack today, but self-hosted HyperDX proves the capability exists in
-the product, and managed ClickStack's own docs page documents a `createSource` operation —
-it just doesn't work when called. Revisit periodically; don't assume this is permanent.
+**Sources: likely a bug/rollout gap, not by design.** Managed ClickStack's own docs page 
+documents a `createSource` operation — it just doesn't work when called. Revisit periodically; 
+don't assume this is permanent.
 
-**Webhooks: a genuine unbuilt feature, not a managed-only bug.** Even the self-hosted spec
-(full CRUD on sources) has no create/update/delete endpoint for webhooks at all. This one
-isn't "broken for managed" — it looks like it doesn't exist anywhere yet.
+**Webhooks: an unbuilt feature** 
 
 **Impact:** without automated source registration, every `clickstack-*` skill run ends with
 a manual, easy-to-forget UI step before HyperDX Search actually shows anything — this
