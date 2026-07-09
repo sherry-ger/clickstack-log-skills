@@ -23,9 +23,7 @@ during validation and how it was fixed.
 **Known gap:** registering a ClickHouse table as a HyperDX "data source" (
 required for the Search tab to show anything) has no working MCP tool or REST
 API today — it's a manual, one-time step per table via the HyperDX UI. This
-looks like a bug in the managed ClickStack API, not an intentional limitation
-— self-hosted HyperDX has full CRUD on sources. See
-`setup/data_source_registration.md` for the full investigation.
+looks like a bug in the managed ClickStack API, not an intentional limitation.
 
 ## Architecture
 
