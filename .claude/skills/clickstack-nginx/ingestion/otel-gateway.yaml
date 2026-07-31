@@ -1,0 +1,289 @@
+# =============================================================================
+# otel-gateway.yaml — Nginx ingestion for ClickStack (Path C: OTel Collector
+# gateway, per-log-type dedicated table)
+# =============================================================================
+#
+# PATH C vs PATH A vs PATH B:
+#   Path A (shelved, see spec.md §2): OTel Collector -> ClickStack's managed
+#     OTLP endpoint -> shared otel_logs table. Rejected — every log type in
+#     one table.
+#   Path B (vector.yaml): Vector -> logs.nginx_access, typed columns.
+#   Path C (this file): OTel Collector -> its own `clickhouse` exporter ->
+#     logs.nginx_otel_logs, a table dedicated to nginx only. Same
+#     Body/LogAttributes-map shape as otel_logs (a hard constraint of the
+#     clickhouse exporter's fixed INSERT statement — confirmed 2026-07-15
+#     against opentelemetry-collector-contrib/exporter/clickhouseexporter's
+#     source), but not shared with any other log type. Parsing logic below
+#     is copied from otel-collector.yaml (Path A draft) — only the exporter
+#     chain changed (otlphttp -> clickhouse, no more basicauth extension,
+#     no more routing to a shared endpoint).
+#
+# Collector distribution: otelcol-contrib required (filelog receiver,
+#   routing connector, and file_storage extension are contrib-only).
+#   https://opentelemetry.io/docs/collector/installation/
+#
+# Run:
+#   tools/otelcol/otelcol-contrib --config otel-gateway.yaml
+#
+# Architecture — two pipelines split by a routing connector:
+#
+#   filelog → transform → resource → routing ──(parsed)──► clickhouse exporter → logs.nginx_otel_logs
+#                                            └─(unparsed)─► file  → dead letter log
+#
+# Required environment variables:
+#   CLICKHOUSE_HOST      e.g. r8fc2baa03.us-west-2.aws.clickhouse.cloud
+#   CLICKHOUSE_USER      ClickHouse Cloud username
+#   CLICKHOUSE_PASSWORD  ClickHouse Cloud password
+#   NGINX_LOG_PATH        path to nginx access log (e.g. /var/log/nginx/access.log)
+# Optional:
+#   NGINX_SERVICE_HOST    value for http.host attribute (default: "")
+# =============================================================================
+
+extensions:
+  # file_storage backs the exporter's sending queue to disk so in-flight
+  # records survive Collector restarts without data loss.
+  file_storage:
+    directory: /var/lib/otelcol/queue
+    timeout:   10s
+
+# =============================================================================
+# RECEIVERS
+# =============================================================================
+receivers:
+  filelog:
+    include:
+      - ${env:NGINX_LOG_PATH}
+    # OTel filelog receiver puts the raw log line into LogRecord.Body
+    # automatically. Body preservation is free — no extra step needed.
+    start_at: beginning
+    operators:
+      # Step 1: parse nginx combined format.
+      # on_error: send — if the regex doesn't match (malformed line), the
+      # record still flows through with Body intact and no parsed
+      # attributes. The routing connector below detects the missing
+      # http.response.status_code and routes to the dead letter pipeline.
+      - type: regex_parser
+        on_error: send
+        regex: '^(?P<remote_addr>[^ ]*) (?P<remote_user>[^ ]*) [^ ]* \[(?P<time_local>[^\]]*)\] "(?P<request_method>[^ ]+) (?P<request_uri>[^ ]*) (?P<http_version>[^"]*)" (?P<status>[0-9]+) (?P<body_bytes_sent>[0-9]+) "(?P<http_referer>[^"]*)" "(?P<http_user_agent>[^"]*)"'
+        parse_to: attributes
+        timestamp:
+          parse_from: attributes.time_local
+          layout: '%d/%b/%Y:%H:%M:%S %z'
+
+      # EXTENDED FORMAT (dummy placeholder, disabled): nginx's default
+      # "combined" format has no $request_time, so there is nothing to parse
+      # here today — see F4's dashboard note on the omitted P95 Latency tile.
+      # If you add `request_time` to your nginx log_format
+      # (e.g. '... "$http_user_agent" $request_time'), switch to this regex
+      # instead (adds a trailing \s+(?P<request_time>[0-9.]+) group) and add
+      # the matching OTTL cast in the transform processor below:
+      #
+      # - type: regex_parser
+      #   on_error: send
+      #   regex: '^(?P<remote_addr>[^ ]*) (?P<remote_user>[^ ]*) [^ ]* \[(?P<time_local>[^\]]*)\] "(?P<request_method>[^ ]+) (?P<request_uri>[^ ]*) (?P<http_version>[^"]*)" (?P<status>[0-9]+) (?P<body_bytes_sent>[0-9]+) "(?P<http_referer>[^"]*)" "(?P<http_user_agent>[^"]*)" (?P<request_time>[0-9.]+)'
+      #   parse_to: attributes
+      #   timestamp:
+      #     parse_from: attributes.time_local
+      #     layout: '%d/%b/%Y:%H:%M:%S %z'
+
+
+# =============================================================================
+# PROCESSORS
+# =============================================================================
+processors:
+  # ---------------------------------------------------------------------------
+  # Transform: severity mapping + OTel semantic convention renames.
+  # Uses OTTL (OpenTelemetry Transformation Language).
+  # error_mode: ignore — if a statement references a missing attribute (i.e.
+  # a parse failure flowed through), log the error and continue. The record
+  # is not dropped; it reaches the routing connector with no
+  # http.response.status_code, which routes it to the dead letter pipeline.
+  # ---------------------------------------------------------------------------
+  transform:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          # int_parser is not a valid stanza operator on otelcol-contrib
+          # 0.156.0 (confirmed live 2026-07-15: "unsupported type
+          # 'int_parser'" — it does not exist as a filelog operator type).
+          # Cast via OTTL's Int() converter instead, before any numeric
+          # comparison below.
+          - set(attributes["status"], Int(attributes["status"]))
+          - set(attributes["body_bytes_sent"], Int(attributes["body_bytes_sent"]))
+          # EXTENDED FORMAT (dummy placeholder, disabled): pairs with the
+          # commented request_time regex group above. Once enabled, rename
+          # to the OTel semantic convention key and cast to a float:
+          # - set(attributes["http.server.request.duration"], Double(attributes["request_time"]))
+          # - delete_key(attributes, "request_time")
+          # Severity from HTTP status code (integer comparison).
+          - set(severity_number, 17) where attributes["status"] >= 500
+          - set(severity_text, "ERROR") where attributes["status"] >= 500
+          - set(severity_number, 13) where attributes["status"] >= 400 and attributes["status"] < 500
+          - set(severity_text, "WARN") where attributes["status"] >= 400 and attributes["status"] < 500
+          - set(severity_number, 9) where attributes["status"] < 400
+          - set(severity_text, "INFO") where attributes["status"] < 400
+
+          # Rename to OTel HTTP semantic conventions.
+          - set(attributes["http.request.method"], attributes["request_method"])
+          - delete_key(attributes, "request_method")
+          - set(attributes["url.path"], attributes["request_uri"])
+          - delete_key(attributes, "request_uri")
+          - set(attributes["http.response.status_code"], attributes["status"])
+          - delete_key(attributes, "status")
+          - set(attributes["client.address"], attributes["remote_addr"])
+          - delete_key(attributes, "remote_addr")
+          - set(attributes["http.response.body.size"], attributes["body_bytes_sent"])
+          - delete_key(attributes, "body_bytes_sent")
+          - set(attributes["user_agent.original"], attributes["http_user_agent"])
+          - delete_key(attributes, "http_user_agent")
+          - set(attributes["http.request.header.referer"], attributes["http_referer"])
+          - delete_key(attributes, "http_referer")
+          - set(attributes["http.version"], attributes["http_version"])
+          - delete_key(attributes, "http_version")
+
+          # Normalise sentinel values to empty string.
+          - replace_pattern(attributes["http.request.header.referer"], "^-$", "")
+          - replace_pattern(attributes["client.address"], "^-$", "")
+
+          # http.host from environment (combined format doesn't include Host header).
+          - set(attributes["http.host"], "${env:NGINX_SERVICE_HOST}")
+
+  # ---------------------------------------------------------------------------
+  # Resource: set service.name — becomes ServiceName column in
+  # logs.nginx_otel_logs (same derivation the clickhouse exporter uses for
+  # otel_logs' own ServiceName column).
+  # ---------------------------------------------------------------------------
+  resource:
+    attributes:
+      - action: upsert
+        key:   service.name
+        value: nginx
+
+  # ---------------------------------------------------------------------------
+  # GeoIP enrichment (dummy placeholder, disabled) — see F4's dashboard note
+  # on the omitted Top Countries tile. OTel-native equivalent of vector.yaml's
+  # commented geoip_enrich/geoip_flatten transforms. Confirmed available in
+  # this otelcol-contrib 0.156.0 build (`geoip`, module
+  # opentelemetry-collector-contrib/processor/geoipprocessor) before
+  # documenting — not assumed.
+  #
+  # Requires a MaxMind .mmdb file (same GeoLite2/GeoIP2 file vector.yaml's
+  # placeholder uses). To enable:
+  #   1. Uncomment the `geoip` processor below.
+  #   2. Add `geoip` to the `logs` pipeline's processors list
+  #      (after `transform`, since it reads the `client.address` attribute
+  #      `transform` sets).
+  #   3. context: record (not the default `resource`) — these are per-log-line
+  #      attributes, not resource-level.
+  #   4. Attribute names differ from Vector's flat country_code/country_name/
+  #      city_name/latitude/longitude — this processor writes geo.country.iso_code,
+  #      geo.country_name, geo.city_name, geo.location.lat, geo.location.lon
+  #      into LogAttributes instead. Update otel_gateway_dashboard.json's Top
+  #      Countries tile (currently omitted) to read these keys once enabled.
+  #
+  # geoip:
+  #   providers:
+  #     maxmind:
+  #       database_path: ${env:GEOIP_DB_PATH}   # e.g. /path/to/GeoLite2-City.mmdb
+  #   context: record
+  #   attributes: [client.address]
+
+# =============================================================================
+# CONNECTORS
+# =============================================================================
+connectors:
+  # routing connector splits parsed vs unparsed records into separate
+  # pipelines. Records where http.response.status_code is nil failed to
+  # parse (on_error:send let them through with no attributes). Everything
+  # else goes to the main pipeline.
+  routing:
+    default_pipelines: [logs/main]
+    error_mode: ignore
+    table:
+      # `condition` (not the deprecated `statement`) with a context-qualified
+      # path (log.attributes[...]) — confirmed live 2026-07-15 against the
+      # routing connector's current README; a bare `attributes[...]` path
+      # fails context inference ("unable to infer a valid context").
+      - condition: log.attributes["http.response.status_code"] == nil
+        pipelines: [logs/dead_letter]
+
+# =============================================================================
+# EXPORTERS
+# =============================================================================
+exporters:
+  # Main: clickhouse exporter -> logs.nginx_otel_logs (Path C — this
+  # project's own dedicated table, NOT the shared otel_logs). create_schema:
+  # false — the table already exists (see schema/otel_gateway_table.sql,
+  # applied live in F1); this project owns its indexes/TTL/partitioning, not
+  # the exporter's own default DDL.
+  clickhouse:
+    endpoint: https://${env:CLICKHOUSE_HOST}:8443
+    username: ${env:CLICKHOUSE_USER}
+    password: ${env:CLICKHOUSE_PASSWORD}
+    database: logs
+    create_schema: false
+    logs_table_name: nginx_otel_logs
+    timeout: 5s
+    sending_queue:
+      enabled:  true
+      storage:  file_storage   # disk-backed — survives restarts
+      batch:
+        flush_timeout: 5s
+        min_size: 100
+    retry_on_failure:
+      enabled:          true
+      initial_interval: 5s
+      max_interval:     30s
+      max_elapsed_time: 300s
+
+  # Dead letter: local file for parse failures.
+  # One JSON object per line: {"timestamp":..., "body":"<raw line>"}.
+  # Monitor with: wc -l /var/log/otelcol/nginx_dead_letter.json
+  # A non-zero and growing count means nginx log format changed or a new
+  # log line pattern is breaking the regex.
+  file/dead_letter:
+    path: /var/log/otelcol/nginx_dead_letter.json
+    rotation:
+      max_megabytes: 100
+      max_days:      7
+      max_backups:   3
+
+# =============================================================================
+# SERVICE
+# =============================================================================
+service:
+  extensions: [file_storage]
+
+  pipelines:
+    # Entry pipeline: parse + enrich → routing connector.
+    logs:
+      receivers:  [filelog]
+      processors: [transform, resource]
+      exporters:  [routing]
+
+    # Main pipeline: successfully parsed records → logs.nginx_otel_logs.
+    logs/main:
+      receivers:  [routing]
+      exporters:  [clickhouse]
+
+    # Dead letter pipeline: unparsed records → local file.
+    logs/dead_letter:
+      receivers: [routing]
+      exporters: [file/dead_letter]
+
+  telemetry:
+    logs:
+      level: warn
+    metrics:
+      # `address:` shorthand is deprecated on otelcol-contrib 0.156.0
+      # (confirmed live 2026-07-15: "has invalid keys: address") — the
+      # `readers`/`pull`/`exporter` structure below is the current syntax.
+      # Exposes otelcol_exporter_sent_log_records per exporter at :8888/metrics.
+      # Compare file/dead_letter count vs clickhouse count to monitor parse error rate.
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888

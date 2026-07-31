@@ -7,15 +7,26 @@ SKILL.md takes precedence; when a rule is silent, fall back here.
 
 ## 1. Ingestion Paths
 
-**Path A — OTel-native**
-Logs flow through OTel Collector → standard `otel_logs` table. Raw line in `Body`,
-parsed fields in `LogAttributes` map. Materialized columns can extract high-value
-fields for faster queries. Automatic trace correlation with `otel_traces`.
-
 **Path B — Custom direct-to-ClickHouse (recommended for most users)**
 Logs flow through Vector / Fluent Bit / Fluentd → dedicated table (e.g. `logs.nginx_access`).
 Raw line in `Body`, parsed fields as dedicated typed columns. Better query performance
-and compression; no automatic OTel trace correlation.
+and compression; no automatic OTel trace correlation. Live in all four skills.
+
+**Path C — OTel Collector gateway, dedicated per-log-type table**
+One OTel Collector, one pipeline per log type, each ending in its own `clickhouse` exporter
+pointed at that log type's own OTel-shaped table (e.g. `logs.nginx_otel_logs`) — never the
+shared `otel_logs`. Raw line in `Body`, parsed fields in `LogAttributes` map. The column set is
+fixed by the exporter's `INSERT` statement, so typed columns are structurally unreachable —
+accepted tradeoff, not a gap to close. Choose it to standardize on OTel Collector as the
+ingestion agent. Live in `clickstack-nginx`; other skills in a future phase.
+
+**Path A — OTel-native, shared `otel_logs` table: SHELVED, do not offer.**
+Logs flow through OTel Collector → ClickStack's managed OTLP endpoint → the standard, *shared*
+`otel_logs` table. Feasible and officially supported, but deliberately rejected: every log type
+lands in one shared table. Path A artifacts still present in `clickstack-nginx`
+(`ingestion/otel-collector.yaml`, `schema/otel_materialized_cols.sql`) and the §13 semantic
+conventions below are retained for institutional memory only. See `spec.md` §2 and
+`otel-native-migration-feasibility.md`. Point users asking for OTel Collector at **Path C**.
 
 ---
 
@@ -292,7 +303,13 @@ The new `JSON` ClickHouse data type is **GA in version 25.3+** (no experimental 
 
 ---
 
-## 13. OTel Semantic Conventions (Path A materialized columns)
+## 13. OTel Semantic Conventions
+
+**The attribute keys in this table are still current — they're the keys Path C pipelines write
+into `LogAttributes`.** The materialized-column *mechanism* below is Path A (shelved, §1); on
+Path C you read these keys straight out of the map with an explicit cast instead, e.g.
+`toUInt16OrDefault(LogAttributes['http.response.status_code'], toUInt16(0))`. Note the
+`toUInt16(0)` default — a bare `0` infers as `UInt8` and ClickHouse rejects the mismatch.
 
 When adding materialized columns to `otel_logs` for HTTP log types:
 

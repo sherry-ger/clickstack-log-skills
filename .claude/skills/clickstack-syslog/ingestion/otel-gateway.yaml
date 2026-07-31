@@ -1,0 +1,400 @@
+# =============================================================================
+# otel-gateway.yaml — Syslog ingestion for ClickStack (Path C: OTel Collector
+# gateway, per-log-type dedicated table)
+# =============================================================================
+#
+# PATH C vs PATH A vs PATH B:
+#   Path A (shelved, see spec.md §2): OTel Collector -> ClickStack's managed
+#     OTLP endpoint -> shared otel_logs table. Rejected — every log type in
+#     one table. ingestion/otel-collector.yaml is that shelved draft.
+#   Path B (vector.yaml + vector-ssh-auth.yaml): Vector -> logs.syslog, typed
+#     columns.
+#   Path C (this file): OTel Collector -> its own `clickhouse` exporter ->
+#     logs.syslog_otel_logs, a table dedicated to syslog only. Same
+#     Body/LogAttributes-map shape as otel_logs, but not shared with any other
+#     log type.
+#
+# Collector distribution: otelcol-contrib required (syslog + file_log
+#   receivers, routing connector, clickhouse exporter, and file_storage
+#   extension are all contrib-only). Validated against 0.156.0.
+#
+# TWO PIPELINES, ONE TABLE — mirroring Path B's two Vector configs:
+#
+#   syslog receiver (tcp)  → transform/syslog → resource/syslog ─┐
+#                                                                ├→ routing ─(ok)──→ clickhouse → logs.syslog_otel_logs
+#   file_log receiver      → transform/ssh    → resource/ssh    ─┘         └─(bad)→ file → dead letter
+#     (/var/log/auth.log)
+#
+#   Why two: wire-protocol syslog carries a <PRI> prefix and is parsed by the
+#   `syslog` receiver. /var/log/auth.log does NOT have <PRI> (the local log
+#   daemon writes it without one) and the syslog receiver rejects those lines
+#   outright with "expecting a priority value within angle brackets" —
+#   confirmed live 2026-07-30. Hence a separate file_log pipeline, exactly as
+#   Path B needs a separate vector-ssh-auth.yaml.
+#
+#   ServiceName distinguishes them ('syslog' vs 'ssh-auth'), which is also the
+#   table's second ORDER BY component, so the two cluster apart on disk.
+#
+# -----------------------------------------------------------------------------
+# LIVE-OBSERVED RECEIVER BEHAVIOUR (2026-07-30, otelcol-contrib 0.156.0)
+# -----------------------------------------------------------------------------
+# The Path A draft (ingestion/otel-collector.yaml) guessed at the syslog
+# receiver's output and said so in its own header. It was checked here by
+# running the receiver with a `debug` exporter and reading the real attribute
+# set, on both protocols, rather than carrying the guesses forward. Findings —
+# four of them differ from that draft:
+#
+#   1. Attribute names are snake_case: `proc_id` and `msg_id`, NOT `procid` /
+#      `msgid`. The draft's defensive both-spellings renaming was unnecessary
+#      but harmless; this file renames one way, from the confirmed name.
+#   2. `facility` is the NUMERIC code (Int) and `facility_text` is the NAME
+#      (Str, e.g. "auth", "local0"). Path B's columns are the other way round:
+#      `facility` = name, `facility_code` = number. So the two are SWAPPED
+#      below to match Path B's naming. `facility_text` did not appear in the
+#      draft at all.
+#   3. `severity_code` IS NOT EMITTED — the draft's fear was correct, and its
+#      `set(attributes["severity_code"], 6)` fallback would have labelled every
+#      record "info". It's derived deterministically here instead, from the PRI
+#      decomposition severity = priority - facility*8. Verified against 4 real
+#      records across both protocols: 37-4*8=5 (notice), 10-1*8=2 (crit),
+#      135-16*8=7 (debug), 165-20*8=5 (notice). No receiver-version dependency.
+#   4. The receiver sets its own SeverityText/SeverityNumber using syslog-native
+#      names and OTel syslog numbers — e.g. "crit"/18, "notice"/10. These
+#      CONFLICT with this project's common/COMMON.md §4 convention ("ERROR"/17,
+#      "INFO"/9) that every other skill and table follows. They are overridden
+#      below from severity_code, so this table's severity values match Path B's
+#      and stay comparable across skills.
+#
+# Also observed:
+#   - RFC 5424 only: `msg_id`, `version` (Int), and `structured_data` — which
+#     arrives as a Map, not a String, so it's stringified below (a Map can't go
+#     into LogAttributes' String values as-is).
+#   - RFC 3164 has no MSGID or SD by definition; those keys are simply absent.
+#   - Malformed lines (no <PRI>) still reach the pipeline — the receiver's
+#     default on_error is `send` — but with NO attributes, Timestamp at epoch 0
+#     (1970-01-01), and Body holding the raw line. The routing connector below
+#     catches them on `hostname == nil`; without that they'd insert at epoch 0.
+#   - BSD timestamps have no year. The receiver resolves "Dec 10" to the most
+#     recent PAST Dec 10 (2025-12-10 when run in July 2026) — it back-dates
+#     rather than assuming the current year, which differs from Vector's
+#     documented behaviour. It reads the clock-time part as LOCAL time and
+#     converts to UTC (18:10 PDT -> 01:10Z next day), verified live.
+#
+# -----------------------------------------------------------------------------
+# !! REPLAYING OLD LOGS SILENTLY DESTROYS THEM — read before backfilling !!
+# -----------------------------------------------------------------------------
+# Combine the back-dating above with logs.syslog_otel_logs' 30-day TTL and you
+# get silent, total data loss with NO error at any layer.
+#
+# Observed live 2026-07-30, replaying test/sample_syslog.log ("Dec 10" lines):
+#   - the receiver dated them 2025-12-10
+#   - all 20 rows inserted successfully
+#   - the exporter reported success (otelcol_exporter_sent_log_records = 20)
+#   - the collector logged no error
+#   - ClickHouse then dropped the ENTIRE part immediately, because
+#     2025-12-10 + INTERVAL 30 DAY expired on 2026-01-09, ~7 months earlier.
+#     system.parts showed partition 2025-12-10 going 20 rows -> active=0 ->
+#     a 0-row merged part.
+#   - final table contents: nothing.
+#
+# So: any archive or fixture replay whose timestamps are older than the TTL
+# vanishes, and every success metric you'd normally check says it worked. If you
+# need to backfill historical syslog, raise or drop the TTL on
+# logs.syslog_otel_logs FIRST, ingest, then reinstate it. When smoke-testing
+# this config, generate fixture lines dated today rather than replaying the
+# committed samples as-is.
+#
+# Run:
+#   tools/otelcol/otelcol-contrib --config otel-gateway.yaml
+#
+# Required environment variables:
+#   CLICKHOUSE_HOST      e.g. r8fc2baa03.us-west-2.aws.clickhouse.cloud
+#   CLICKHOUSE_USER      ClickHouse Cloud username
+#   CLICKHOUSE_PASSWORD  ClickHouse Cloud password
+# Optional:
+#   SYSLOG_PROTOCOL      rfc3164 (default) | rfc5424
+#   SYSLOG_LISTEN_ADDR   default 0.0.0.0:6514
+#   SYSLOG_TIMEZONE      default UTC — IANA zone for RFC 3164's timezone-less
+#                        timestamps. See the receiver block; the default differs
+#                        from the SSH pipeline's behaviour, so set it explicitly.
+#   SYSLOG_SERVICE_NAME  default syslog
+#   SSH_AUTH_LOG_PATH    default /var/log/auth.log (use /var/log/secure on RHEL)
+#   SSH_SERVICE_NAME     default ssh-auth
+#
+# PREREQUISITE: logs.syslog_otel_logs must already exist —
+# create_schema: false means the exporter will NOT create it and hard-fails at
+# startup on a missing or mismatched table. Run schema/otel_gateway_table.sql first.
+# =============================================================================
+
+extensions:
+  file_storage:
+    directory: /var/lib/otelcol/queue
+    timeout:   10s
+    # Without this the collector refuses to start on a host where the directory
+    # doesn't already exist ("directory must exist: ... no such file or
+    # directory") — which is any fresh install. Caught by `otelcol-contrib
+    # validate` on this config, 2026-07-30.
+    create_directory: true
+
+# =============================================================================
+# RECEIVERS
+# =============================================================================
+receivers:
+  # ---------------------------------------------------------------------------
+  # Wire-protocol syslog: RFC 3164 / RFC 5424 over TCP, from rsyslog/syslog-ng.
+  # ---------------------------------------------------------------------------
+  syslog:
+    protocol: ${env:SYSLOG_PROTOCOL:-rfc3164}
+    # TIMEZONE — the two pipelines disagree by default, set this deliberately.
+    #
+    # RFC 3164 timestamps ("Jul 30 18:12:15") carry no timezone, so each
+    # receiver has to assume one, and they assume DIFFERENTLY (verified live
+    # 2026-07-30, same wall-clock line through both):
+    #   syslog receiver    -> treats it as UTC        -> stored 18:12:15Z
+    #   file_log regex_parser -> treats it as LOCAL   -> stored 01:10:16Z (+7h from PDT)
+    # Left alone on a non-UTC host that's a 7-hour skew between the wire and
+    # SSH-auth pipelines for the same instant, which also pushes wire data
+    # outside any "last 5 minutes" alert window.
+    #
+    # Set to the IANA zone your senders actually stamp in. `Local` follows the
+    # collector host's zone, which matches the file_log pipeline's behaviour and
+    # is usually right when senders are in the same zone as this collector.
+    # Default UTC matches the receiver's own default and is correct for senders
+    # that emit UTC (rsyslog's default on most distros) — but confirm rather
+    # than inherit it. RFC 5424 timestamps carry an offset, so this is ignored
+    # for them.
+    location: ${env:SYSLOG_TIMEZONE:-UTC}
+    tcp:
+      listen_address: ${env:SYSLOG_LISTEN_ADDR:-0.0.0.0:6514}
+
+  # ---------------------------------------------------------------------------
+  # SSH auth log: tail the file directly. `file_log`, not `filelog` — the
+  # latter is a deprecated alias in 0.156.0 and logs a warning on startup.
+  # ---------------------------------------------------------------------------
+  file_log:
+    include:
+      - ${env:SSH_AUTH_LOG_PATH:-/var/log/auth.log}
+    start_at: end
+    operators:
+      # BSD-style "Mon DD HH:MM:SS HOST APP[PID]: MESSAGE" — no <PRI>.
+      # Regex ported from vector-ssh-auth.yaml's parse_regex. PROCID is
+      # optional: some daemons omit the [pid] bracket.
+      # on_error: send — a non-matching line is passed through with no
+      # attributes so the routing connector can dead-letter it, rather than
+      # being silently dropped here.
+      - type: regex_parser
+        on_error: send
+        regex: '^(?P<ts>\w{3}\s+\d{1,2} \d{2}:\d{2}:\d{2}) (?P<hostname>\S+) (?P<appname>[^\[:]+?)(?:\[(?P<procid>\d+)\])?: (?P<message>.*)$'
+        parse_to: attributes
+        timestamp:
+          parse_from: attributes.ts
+          # %b %e handles both "Dec  1" (space-padded) and "Dec 10".
+          layout: '%b %e %H:%M:%S'
+
+# =============================================================================
+# PROCESSORS
+# =============================================================================
+processors:
+  # ---------------------------------------------------------------------------
+  # Wire-protocol syslog normalization.
+  #
+  # ORDER MATTERS in the facility block: severity_code is computed from the
+  # numeric `facility` BEFORE `facility` is overwritten with the text value.
+  # ---------------------------------------------------------------------------
+  transform/syslog:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          # --- severity_code from the PRI decomposition -------------------
+          # PRI = facility*8 + severity, so severity = PRI - facility*8.
+          # Held in a temp key to keep the arithmetic to one operator per
+          # statement rather than relying on OTTL precedence.
+          - set(attributes["_fac8"], attributes["facility"] * 8) where attributes["facility"] != nil
+          - set(attributes["severity_code"], attributes["priority"] - attributes["_fac8"]) where attributes["_fac8"] != nil
+          - delete_key(attributes, "_fac8")
+
+          # --- facility: swap to Path B's naming --------------------------
+          # Receiver: facility=Int code, facility_text=name.
+          # Path B:   facility_code=Int code, facility=name.
+          - set(attributes["facility_code"], attributes["facility"]) where attributes["facility"] != nil
+          - set(attributes["facility"], attributes["facility_text"]) where attributes["facility_text"] != nil
+          - delete_key(attributes, "facility_text")
+
+          # --- snake_case -> Path B column names -------------------------
+          - set(attributes["procid"], attributes["proc_id"]) where attributes["proc_id"] != nil
+          - delete_key(attributes, "proc_id")
+          - set(attributes["msgid"], attributes["msg_id"]) where attributes["msg_id"] != nil
+          - delete_key(attributes, "msg_id")
+
+          # --- structured_data: Map (rfc5424) -> String ------------------
+          # LogAttributes is Map(LowCardinality(String), String); a Map value
+          # cannot be stored as-is.
+          - set(attributes["structured_data"], String(attributes["structured_data"])) where attributes["structured_data"] != nil
+
+          # --- severity: override the receiver's own values ---------------
+          # See finding 4 in the header. common/COMMON.md §4 mapping:
+          #   0 EMERG, 1 ALERT -> FATAL/21
+          #   2 CRIT,  3 ERR   -> ERROR/17
+          #   4 WARNING        -> WARN/13
+          #   5 NOTICE, 6 INFO -> INFO/9
+          #   7 DEBUG          -> DEBUG/5
+          - set(severity_text, "FATAL") where attributes["severity_code"] != nil and attributes["severity_code"] <= 1
+          - set(severity_number, 21)    where attributes["severity_code"] != nil and attributes["severity_code"] <= 1
+          - set(severity_text, "ERROR") where attributes["severity_code"] >= 2 and attributes["severity_code"] <= 3
+          - set(severity_number, 17)    where attributes["severity_code"] >= 2 and attributes["severity_code"] <= 3
+          - set(severity_text, "WARN")  where attributes["severity_code"] == 4
+          - set(severity_number, 13)    where attributes["severity_code"] == 4
+          - set(severity_text, "INFO")  where attributes["severity_code"] >= 5 and attributes["severity_code"] <= 6
+          - set(severity_number, 9)     where attributes["severity_code"] >= 5 and attributes["severity_code"] <= 6
+          - set(severity_text, "DEBUG") where attributes["severity_code"] == 7
+          - set(severity_number, 5)     where attributes["severity_code"] == 7
+
+  # ---------------------------------------------------------------------------
+  # SSH auth log normalization.
+  #
+  # No <PRI> exists here, so severity is a content heuristic — the same rule
+  # set as vector-ssh-auth.yaml and custom_table.sql's header.
+  #
+  # severity_code is derived FROM the heuristic (4=WARNING, 6=INFO), never left
+  # at 0: 0 is EMERG on the real syslog scale, so a hardcoded 0 would
+  # misclassify every SSH event as an emergency in the severity KPIs. This bug
+  # was caught on Path B during live validation (prompt_plan.md D2) — carrying
+  # the fix forward here rather than repeating it.
+  # ---------------------------------------------------------------------------
+  transform/ssh:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          - delete_key(attributes, "ts")
+
+          # Wire-protocol-only fields, absent from this format entirely.
+          # Set explicitly so both pipelines produce the same key set.
+          - set(attributes["facility"], "") where attributes["facility"] == nil
+          - set(attributes["facility_code"], 0) where attributes["facility_code"] == nil
+          - set(attributes["priority"], 0) where attributes["priority"] == nil
+          - set(attributes["structured_data"], "") where attributes["structured_data"] == nil
+          - set(attributes["msgid"], "") where attributes["msgid"] == nil
+          - set(attributes["procid"], "") where attributes["procid"] == nil
+
+          # Severity heuristic on message content. WARN first, then INFO for
+          # anything not matched — order matters, the INFO rule is the default.
+          - set(attributes["severity_code"], 6) where attributes["message"] != nil
+          - set(attributes["severity_code"], 4) where IsMatch(attributes["message"], "(?i)failed password|authentication failure|possible break-in attempt|invalid user")
+          - set(severity_text, "WARN")  where attributes["severity_code"] == 4
+          - set(severity_number, 13)    where attributes["severity_code"] == 4
+          - set(severity_text, "INFO")  where attributes["severity_code"] == 6
+          - set(severity_number, 9)     where attributes["severity_code"] == 6
+
+  resource/syslog:
+    attributes:
+      - action: upsert
+        key:   service.name
+        value: ${env:SYSLOG_SERVICE_NAME:-syslog}
+
+  resource/ssh:
+    attributes:
+      - action: upsert
+        key:   service.name
+        value: ${env:SSH_SERVICE_NAME:-ssh-auth}
+
+# =============================================================================
+# CONNECTORS
+# =============================================================================
+connectors:
+  # Splits parsed from unparsed. `hostname` is set by BOTH pipelines on
+  # success and absent on failure in both (the syslog receiver emits a
+  # no-attribute record for a missing <PRI>; regex_parser's on_error: send does
+  # the same for a non-matching line), so one condition covers both.
+  #
+  # `condition` (not the deprecated `statement`) with a context-qualified path
+  # — a bare attributes[...] path fails OTTL context inference ("unable to
+  # infer a valid context"). Confirmed on nginx's Path C config, 2026-07-15.
+  routing:
+    default_pipelines: [logs/main]
+    error_mode: ignore
+    table:
+      - condition: log.attributes["hostname"] == nil
+        pipelines: [logs/dead_letter]
+
+# =============================================================================
+# EXPORTERS
+# =============================================================================
+exporters:
+  # Path C — this project's own dedicated table, NOT the shared otel_logs.
+  # create_schema: false — the table already exists (schema/otel_gateway_table.sql);
+  # this project owns its indexes/TTL/partitioning, not the exporter's default DDL.
+  # HTTPS on 8443, the same interface mcp-clickhouse uses — the native
+  # tcp://clickhouse:// protocol is not needed (confirmed on nginx, 2026-07-15).
+  clickhouse:
+    endpoint: https://${env:CLICKHOUSE_HOST}:8443
+    username: ${env:CLICKHOUSE_USER}
+    password: ${env:CLICKHOUSE_PASSWORD}
+    database: logs
+    create_schema: false
+    logs_table_name: syslog_otel_logs
+    timeout: 5s
+    sending_queue:
+      enabled:  true
+      storage:  file_storage   # disk-backed — survives restarts
+      batch:
+        flush_timeout: 5s
+        min_size: 100
+    retry_on_failure:
+      enabled:          true
+      initial_interval: 5s
+      max_interval:     30s
+      max_elapsed_time: 60s
+
+  # Dead letter: unparseable lines, raw Body intact, as OTLP JSON. A local
+  # file, not a table — so no ClickStack tile or alert can be built over it.
+  # Monitor via the collector's own telemetry instead; see
+  # mcp/otel_gateway_alerts.json for the Prometheus rule.
+  file/dead_letter:
+    path: /var/log/otelcol/syslog_dead_letter.json
+    rotation:
+      max_megabytes: 100
+      max_days:      7
+      max_backups:   3
+
+# =============================================================================
+# SERVICE
+# =============================================================================
+service:
+  extensions: [file_storage]
+
+  pipelines:
+    # Two ingest pipelines, each with its own parsing, both feeding the router.
+    logs/syslog_in:
+      receivers:  [syslog]
+      processors: [transform/syslog, resource/syslog]
+      exporters:  [routing]
+
+    logs/ssh_in:
+      receivers:  [file_log]
+      processors: [transform/ssh, resource/ssh]
+      exporters:  [routing]
+
+    # Shared destinations.
+    logs/main:
+      receivers: [routing]
+      exporters: [clickhouse]
+
+    logs/dead_letter:
+      receivers: [routing]
+      exporters: [file/dead_letter]
+
+  telemetry:
+    logs:
+      level: info
+    metrics:
+      # Current-generation structure. The `address:` shorthand is
+      # deprecated/invalid on this version ("has invalid keys: address") —
+      # confirmed on nginx's Path C config, 2026-07-15.
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888

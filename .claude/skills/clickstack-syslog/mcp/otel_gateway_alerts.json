@@ -1,0 +1,65 @@
+{
+  "_final": true,
+  "_path": "Path C — OTel Collector gateway -> logs.syslog_otel_logs (see spec.md 'Path C (OTel Collector Gateway) Adoption Plan')",
+  "_note": "FINALIZED against the real clickstack_save_alert schema (Task H5, 2026-07-30). Both alerts created live and live-fire validated: each reached ALERT state at the 01:25 tick, the first fixed window after the 01:22:26 test batch, and again at 01:45 on a second batch. executionErrors empty on both. Wired to the same Slack webhook as every other skill (webhookId 6a4d9cf46aea0c59da03fcb2) — see spec.md Known Gaps §8: no MCP/REST endpoint exists to create webhooks, only to list them.",
+  "_dashboard": "Syslog Overview (OTel Gateway) — dashboardId 6a6bf8350166e0dd6eee79d9 in mcp/otel_gateway_dashboard.json",
+  "_coexistence": "These alert IDs are distinct from the Path B alerts in mcp/alerts.json (6a4ed2d82529ed91cad359c5, 6a4ed2d973fd79008bd2c138). Nothing in Path B was modified — verified during H5 by filtering clickstack_get_alert on state=ALERT, which returned ONLY these two while both Path B alerts stayed OK.",
+  "_parity": "FULL parity with Path B — both Path B alerts have a real, firable Path C equivalent, and no substitution was needed. This differs from clickstack-nginx's Path C, where Path B's P95 Latency alert had no equivalent and a 4xx-spike alert stood in for it.",
+
+  "_alert_timing": "HyperDX evaluates on FIXED clock-aligned windows (e.g. 01:25:00-01:30:00), not a rolling last-N-minutes. Two consequences, both hit in practice: (1) test data spread across a boundary is split between two windows and may cross the threshold in neither, so cluster it inside one window; (2) a single batch ages out between ticks, so a validation run must keep feeding. H5 used a per-minute feeder for both. Originally discovered on Path B (mcp/alerts.json) and re-confirmed here.",
+
+  "_test_method": "Both alerts were driven THROUGH the collector, not by raw INSERT. Per minute: 60 'Failed password' lines appended to the tailed auth log (brute-force), plus 20 wire-protocol lines at PRI 11 (facility 1 user, severity 3 err) sent over TCP. The wire half is required: SSH failures derive severity_code 4 (WARN), so they inflate the error-rate DENOMINATOR without touching the numerator and cannot raise error rate on their own. 20/80 = 25%.",
+
+  "_timezone_warning": "The validation run set SYSLOG_TIMEZONE=Local. By default the two pipelines disagree on RFC 3164's timezone-less timestamps — the syslog receiver reads them as UTC, file_log's regex_parser as local — which on a non-UTC host lands the wire pipeline hours away from the SSH pipeline and outside the alert window entirely. With Local set, both pipelines landed at an identical 01:22:26. See ingestion/otel-gateway.yaml's receiver block.",
+
+  "alerts": [
+    {
+      "id": "6a6bf8a8c0c5c84114ff99f9",
+      "name": "Syslog (OTel Gateway) — High Error Rate",
+      "_tile": "Error Rate % — tileId 6a6bf8350166e0dd6eee79cb in mcp/otel_gateway_dashboard.json",
+      "_parity": "Direct port of Path B's 'Syslog — High Error Rate' (same threshold, thresholdType, interval, webhook). The tile reads logs.syslog_otel_events_per_min instead of Path B's rollup.",
+      "_description": "Fires when more than 5% of all syslog events are severity_code <= 3 (EMERG/ALERT/CRIT/ERR) in any 5-minute window.",
+      "_verified": "ALERT at the 01:25 tick with value 25 (%), and at the 01:20 tick with value 35 from the earlier H4 parity batch.",
+      "source": "tile",
+      "dashboardId": "6a6bf8350166e0dd6eee79d9",
+      "tileId": "6a6bf8350166e0dd6eee79cb",
+      "threshold": 5,
+      "thresholdType": "above",
+      "interval": "5m",
+      "channel": {
+        "type": "webhook",
+        "webhookId": "6a4d9cf46aea0c59da03fcb2"
+      },
+      "message": "Syslog (OTel Gateway) error rate exceeded 5% in the last 5 minutes (severity_code <= 3: EMERG/ALERT/CRIT/ERR). Source: logs.syslog_otel_logs. Check 'Recent Critical/Error Logs' and 'Top Hosts' on the Syslog Overview (OTel Gateway) dashboard for root cause."
+    },
+
+    {
+      "id": "6a6bf8abd2f129e54862fb4a",
+      "name": "Syslog (OTel Gateway) — SSH Brute-Force Spike",
+      "_tile": "Failed Logins / min — tileId 6a6bf8350166e0dd6eee79d4 in mcp/otel_gateway_dashboard.json",
+      "_parity": "Direct port of Path B's 'Syslog — SSH Brute-Force Spike' (same threshold, thresholdType, interval, webhook).",
+      "_description": "Fires when more than 50 failed SSH login attempts (across all hosts) occur in any 5-minute window. Aggregate across hosts rather than per-host, because a tile alert evaluates one scalar series, not a per-group breakdown — the same constraint Path B documents. For a per-host alert, create one alert per host, or watch 'Top Attacking IPs' during an active spike.",
+      "_verified": "ALERT at the 01:25 tick with value 180 (3 in-window minutes x 60 failures).",
+      "source": "tile",
+      "dashboardId": "6a6bf8350166e0dd6eee79d9",
+      "tileId": "6a6bf8350166e0dd6eee79d4",
+      "threshold": 50,
+      "thresholdType": "above",
+      "interval": "5m",
+      "channel": {
+        "type": "webhook",
+        "webhookId": "6a4d9cf46aea0c59da03fcb2"
+      },
+      "message": "SSH brute-force spike detected via the OTel gateway: more than 50 failed login attempts in the last 5 minutes. Source: logs.syslog_otel_logs. Check 'Top Attacking IPs' and 'Top Attempted Usernames' for details."
+    },
+
+    {
+      "id": "alert_dead_letter",
+      "name": "Syslog (OTel Gateway) — Parse Failures",
+      "_note": "Not implementable via clickstack_save_alert — same limitation as Path B: the dead letter is a local file (the file/dead_letter exporter in otel-gateway.yaml), not a ClickHouse table, so no tile or saved search can be built over it.",
+      "_implementation": "Monitor via the collector's own Prometheus telemetry, which otel-gateway.yaml exposes on :8888.",
+      "_prometheus_rule": "alert: SyslogOtelGatewayParseFailures\n  expr: increase(otelcol_exporter_sent_log_records_total{exporter=\"file/dead_letter\"}[5m]) > 0\n  for: 1m\n  annotations:\n    summary: Syslog OTel gateway parse failures detected — a sender's format may have changed, or non-<PRI> lines are reaching the wire-protocol listener.",
+      "_coverage_note": "This catches BOTH pipelines. The syslog receiver emits a no-attribute record for a line missing <PRI>, and file_log's regex_parser (on_error: send) does the same for a non-matching line; the routing connector dead-letters both on hostname == nil. Verified in H2: a malformed auth.log line landed in the dead-letter file with Body intact and never reached the table."
+    }
+  ]
+}

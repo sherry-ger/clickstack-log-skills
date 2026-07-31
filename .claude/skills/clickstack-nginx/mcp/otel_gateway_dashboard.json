@@ -1,0 +1,173 @@
+{
+  "_final": true,
+  "_note": "FINALIZED (Phase F, F4, 2026-07-15). Created live as dashboard id 6a57ea6e83b544f1e1102eef ('Nginx Overview (OTel Gateway)'), distinct from Path B's 'Nginx Overview' (id 6a4d9f0d4357920257f6ec1c) so both coexist. Source: nginx_otel_logs (source id 6a57e89528960d92789ef48f), registered manually via the HyperDX UI (no create-source API — see spec.md Known Gaps §1). All 18 tiles verified live with clickstack_query_tile against real test data (F2's 20-row sample_access.log batch + F3's 8-row synthetic batch) — every tile returned non-empty, non-error results.",
+  "_omitted_tiles": [
+    "P95 Latency: dropped, not adapted. Path B's version reads nginx_latency_per_min (quantileMerge over request_time). Path C has no latency-equivalent MV (see otel_gateway_rollup_mvs.sql's header) because neither the OTel gateway's filelog regex nor nginx's default 'combined' LogFormat captures a request-time field — there is nothing real to aggregate. Add this tile back once the gateway's regex/LogFormat is extended to capture it; do not fabricate a query that will only ever return null.",
+    "Top Countries: dropped, not adapted. Path B's version reads nginx_access.country_name, populated by Vector's GeoIP enrichment transform (ingestion/vector.yaml). otel-gateway.yaml has no equivalent enrichment step, so no country data exists for this table. Add back once/if GeoIP enrichment is wired into the OTel gateway pipeline."
+  ],
+  "_adaptations_from_path_b": [
+    "Every tile that read nginx_access's typed columns now reads logs.nginx_otel_logs's LogAttributes[...] map instead, with explicit casts where Path B had a native numeric/IPv4 type (e.g. toUInt16OrDefault(LogAttributes['http.response.status_code'], toUInt16(0)) in place of a plain `status` column read). The literal-0 default in toUInt16OrDefault must be cast explicitly (toUInt16(0)) — ClickHouse rejects a bare UInt8-inferred 0 as a mismatched default type (confirmed live, same fix as otel_gateway_rollup_mvs.sql).",
+    "requests_per_min / errors_per_min / top_urls_per_hour (Path B) -> nginx_otel_requests_per_min / nginx_otel_errors_per_min / nginx_otel_top_urls_per_min (Path C) — see otel_gateway_rollup_mvs.sql. Named '_per_min' directly (not '_per_hour') from the start, avoiding the naming mismatch Path B's own file had to patch after the fact.",
+    "remote_addr (IPv4 typed column, Path B) -> LogAttributes['client.address'] (String, Path C) — same semantic content, no toString() cast needed since it's already a string in the map.",
+    "http_user_agent / http_referer / http_host -> LogAttributes['user_agent.original'] / LogAttributes['http.request.header.referer'] / LogAttributes['http.host']."
+  ],
+
+  "id": "6a57ea6e83b544f1e1102eef",
+  "name": "Nginx Overview (OTel Gateway)",
+  "tags": ["nginx", "otel-gateway"],
+  "tiles": [
+    {
+      "id": "6a57ea6e83b544f1e1102edd", "x": 0, "y": 0, "w": 3, "h": 3,
+      "name": "Total Requests",
+      "config": {
+        "configType": "sql", "displayType": "number", "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT sum(count) AS value FROM logs.nginx_otel_requests_per_min WHERE $__timeFilter(Timestamp)",
+        "numberFormat": { "output": "number", "thousandSeparated": true }
+      }
+    },
+    {
+      "id": "6a57ea6e83b544f1e1102ede", "x": 3, "y": 0, "w": 3, "h": 3,
+      "name": "Avg Requests / min",
+      "config": {
+        "configType": "sql", "displayType": "number", "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT round(sum(count) / (({endDateMilliseconds:Int64} - {startDateMilliseconds:Int64}) / 60000.0), 1) AS value FROM logs.nginx_otel_requests_per_min WHERE $__timeFilter(Timestamp)"
+      }
+    },
+    {
+      "id": "6a57ea6e83b544f1e1102edf", "x": 6, "y": 0, "w": 3, "h": 3,
+      "name": "Error Rate % (5xx)",
+      "config": {
+        "configType": "sql", "displayType": "number", "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT round(sumIf(count, status >= 500) / sum(count) * 100, 2) AS value FROM logs.nginx_otel_requests_per_min WHERE $__timeFilter(Timestamp)",
+        "numberFormat": { "output": "number", "unit": " %" }
+      }
+    },
+    {
+      "id": "6a57ea6e83b544f1e1102ee0", "x": 9, "y": 0, "w": 3, "h": 3,
+      "name": "Unique Visitors",
+      "config": {
+        "configType": "sql", "displayType": "number", "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT uniq(LogAttributes['client.address']) AS value FROM logs.nginx_otel_logs WHERE $__timeFilter_ms(Timestamp)",
+        "numberFormat": { "output": "number", "thousandSeparated": true }
+      }
+    },
+    {
+      "id": "6a57ea6e83b544f1e1102ee1", "x": 12, "y": 0, "w": 3, "h": 3,
+      "name": "Total Bytes Sent",
+      "config": {
+        "configType": "sql", "displayType": "number", "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT sum(toUInt64OrDefault(LogAttributes['http.response.body.size'], toUInt64(0))) AS value FROM logs.nginx_otel_logs WHERE $__timeFilter_ms(Timestamp)",
+        "numberFormat": { "output": "byte" }
+      }
+    },
+    {
+      "id": "6a57ea6e83b544f1e1102ee2", "x": 15, "y": 0, "w": 3, "h": 3,
+      "name": "Bot Traffic %",
+      "config": {
+        "configType": "sql", "displayType": "number", "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT round(countIf(match(LogAttributes['user_agent.original'], '(?i)bot|crawler|spider|scan')) / count() * 100, 1) AS value FROM logs.nginx_otel_logs WHERE $__timeFilter_ms(Timestamp)",
+        "numberFormat": { "output": "number", "unit": " %" }
+      }
+    },
+    {
+      "id": "6a57ea6e83b544f1e1102ee3", "x": 0, "y": 3, "w": 24, "h": 5,
+      "name": "Requests / min by Status Category",
+      "config": {
+        "configType": "sql", "displayType": "stacked_bar", "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT $__timeInterval(Timestamp) AS ts, sumIf(count, status < 300) AS s2xx, sumIf(count, status >= 300 AND status < 400) AS s3xx, sumIf(count, status >= 400 AND status < 500) AS s4xx, sumIf(count, status >= 500) AS s5xx FROM logs.nginx_otel_requests_per_min WHERE $__timeFilter(Timestamp) GROUP BY ts ORDER BY ts LIMIT 1000",
+        "fillNulls": true
+      }
+    },
+    {
+      "id": "6a57ea6e83b544f1e1102ee4", "x": 0, "y": 8, "w": 12, "h": 5,
+      "name": "Status Code Distribution",
+      "config": {
+        "configType": "sql", "displayType": "table", "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT status, sum(count) AS requests FROM logs.nginx_otel_requests_per_min WHERE $__timeFilter(Timestamp) GROUP BY status ORDER BY status LIMIT 100"
+      }
+    },
+    {
+      "id": "6a57ea6e83b544f1e1102ee5", "x": 12, "y": 8, "w": 12, "h": 5,
+      "name": "Bytes Sent over Time",
+      "config": {
+        "configType": "sql", "displayType": "line", "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT $__timeInterval(Timestamp) AS ts, sum(toUInt64OrDefault(LogAttributes['http.response.body.size'], toUInt64(0))) AS bytes FROM logs.nginx_otel_logs WHERE $__timeFilter_ms(Timestamp) GROUP BY ts ORDER BY ts LIMIT 1000",
+        "fillNulls": true
+      }
+    },
+    {
+      "id": "6a57ea6e83b544f1e1102ee6", "x": 0, "y": 13, "w": 12, "h": 5,
+      "name": "5xx Errors / min",
+      "config": {
+        "configType": "sql", "displayType": "line", "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT $__timeInterval(Timestamp) AS ts, sum(count) AS errors FROM logs.nginx_otel_errors_per_min WHERE $__timeFilter(Timestamp) AND status >= 500 GROUP BY ts ORDER BY ts LIMIT 1000",
+        "fillNulls": true
+      }
+    },
+    {
+      "id": "6a57ea6e83b544f1e1102ee7", "x": 12, "y": 13, "w": 12, "h": 5,
+      "name": "4xx Errors / min",
+      "config": {
+        "configType": "sql", "displayType": "line", "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT $__timeInterval(Timestamp) AS ts, sum(count) AS errors FROM logs.nginx_otel_errors_per_min WHERE $__timeFilter(Timestamp) AND status >= 400 AND status < 500 GROUP BY ts ORDER BY ts LIMIT 1000",
+        "fillNulls": true
+      }
+    },
+    {
+      "id": "6a57ea6e83b544f1e1102ee8", "x": 0, "y": 18, "w": 12, "h": 5,
+      "name": "Top 20 Requested URLs",
+      "config": {
+        "configType": "sql", "displayType": "table", "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT request_uri, request_method, sum(count) AS total, sum(errors) AS errors_5xx FROM logs.nginx_otel_top_urls_per_min WHERE $__timeFilter(Timestamp) GROUP BY request_uri, request_method ORDER BY total DESC LIMIT 20"
+      }
+    },
+    {
+      "id": "6a57ea6e83b544f1e1102ee9", "x": 12, "y": 18, "w": 12, "h": 5,
+      "name": "Top 20 URLs by 5xx Errors",
+      "config": {
+        "configType": "sql", "displayType": "table", "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT request_uri, request_method, sum(errors) AS errors_5xx, sum(count) AS total FROM logs.nginx_otel_top_urls_per_min WHERE $__timeFilter(Timestamp) GROUP BY request_uri, request_method ORDER BY errors_5xx DESC LIMIT 20"
+      }
+    },
+    {
+      "id": "6a57ea6e83b544f1e1102eea", "x": 0, "y": 23, "w": 8, "h": 5,
+      "name": "Top 20 Client IPs",
+      "config": {
+        "configType": "sql", "displayType": "table", "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT LogAttributes['client.address'] AS ip, count() AS requests, countIf(toUInt16OrDefault(LogAttributes['http.response.status_code'], toUInt16(0)) >= 400) AS errors FROM logs.nginx_otel_logs WHERE $__timeFilter_ms(Timestamp) GROUP BY ip ORDER BY requests DESC LIMIT 20"
+      }
+    },
+    {
+      "id": "6a57ea6e83b544f1e1102eeb", "x": 8, "y": 23, "w": 8, "h": 5,
+      "name": "Top 10 User Agents",
+      "config": {
+        "configType": "sql", "displayType": "table", "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT LogAttributes['user_agent.original'] AS http_user_agent, count() AS requests FROM logs.nginx_otel_logs WHERE $__timeFilter_ms(Timestamp) GROUP BY http_user_agent ORDER BY requests DESC LIMIT 10"
+      }
+    },
+    {
+      "id": "6a57ea6e83b544f1e1102eec", "x": 16, "y": 23, "w": 8, "h": 5,
+      "name": "Top 10 Referers",
+      "config": {
+        "configType": "sql", "displayType": "table", "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT LogAttributes['http.request.header.referer'] AS http_referer, count() AS requests FROM logs.nginx_otel_logs WHERE $__timeFilter_ms(Timestamp) AND LogAttributes['http.request.header.referer'] != '' GROUP BY http_referer ORDER BY requests DESC LIMIT 10"
+      }
+    },
+    {
+      "id": "6a57ea6e83b544f1e1102eed", "x": 0, "y": 28, "w": 24, "h": 4,
+      "name": "Requests by Host",
+      "config": {
+        "configType": "sql", "displayType": "table", "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT http_host, sum(count) AS total, sumIf(count, status >= 500) AS errors_5xx FROM logs.nginx_otel_requests_per_min WHERE $__timeFilter(Timestamp) GROUP BY http_host ORDER BY total DESC LIMIT 100"
+      }
+    },
+    {
+      "id": "6a57ea6e83b544f1e1102eee", "x": 0, "y": 32, "w": 24, "h": 6,
+      "name": "Recent Error Logs",
+      "config": {
+        "configType": "sql", "displayType": "table", "connectionId": "69c188d82d0b5aa1a07fb49f",
+        "sqlTemplate": "SELECT Timestamp, LogAttributes['client.address'] AS ip, LogAttributes['http.request.method'] AS request_method, LogAttributes['url.path'] AS request_uri, toUInt16OrDefault(LogAttributes['http.response.status_code'], toUInt16(0)) AS status, Body FROM logs.nginx_otel_logs WHERE $__timeFilter_ms(Timestamp) AND SeverityText = 'ERROR' ORDER BY Timestamp DESC LIMIT 100"
+      }
+    }
+  ]
+}

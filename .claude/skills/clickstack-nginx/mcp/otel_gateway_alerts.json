@@ -1,0 +1,55 @@
+{
+  "_final": true,
+  "_path": "Path C — OTel Collector gateway → logs.nginx_otel_logs (see spec.md → 'Path C (OTel Collector Gateway) Adoption Plan')",
+  "_note": "FINALIZED against the real clickstack_save_alert schema (Task F5, 2026-07-30). Both alerts created live and live-fire validated (state ALERT confirmed via clickstack_get_alert). Wired to the same Slack webhook destination as the Path B alerts (webhookId 6a4d9cf46aea0c59da03fcb2) — see spec.md Known Gaps §8: no MCP/REST endpoint exists to create webhooks, only to list them.",
+  "_dashboard": "Nginx Overview (OTel Gateway) — dashboardId 6a57ea6e83b544f1e1102eef in mcp/otel_gateway_dashboard.json",
+  "_coexistence": "These alert IDs are distinct from the Path B alerts in mcp/alerts.json (6a4da04d10d17c6584b594f2, 6a4da04f10d17c6584b594fd). Nothing in Path B was modified — both paths' alerts run side by side, per spec.md's coexistence requirement.",
+
+  "alerts": [
+    {
+      "id": "6a6bd3bf1c35f993949db1cd",
+      "name": "Nginx (OTel Gateway) — High 5xx Error Rate",
+      "_tile": "Error Rate % (5xx) — tileId 6a57ea6e83b544f1e1102edf in mcp/otel_gateway_dashboard.json",
+      "_parity": "Direct port of Path B's 'Nginx — High 5xx Error Rate' (same threshold, thresholdType, interval, webhook). Only the dashboard/tile IDs differ — the underlying tile reads logs.nginx_otel_requests_per_min instead of Path B's typed-column rollup.",
+      "_description": "Fires when more than 5% of all nginx requests return 5xx status in any 5-minute window. Industry baseline: alert at 1% for SLO-sensitive services; 5% is a safe default for general use.",
+      "source": "tile",
+      "dashboardId": "6a57ea6e83b544f1e1102eef",
+      "tileId": "6a57ea6e83b544f1e1102edf",
+      "threshold": 5,
+      "thresholdType": "above",
+      "interval": "5m",
+      "channel": {
+        "type": "webhook",
+        "webhookId": "6a4d9cf46aea0c59da03fcb2"
+      },
+      "message": "Nginx (OTel Gateway) 5xx error rate exceeded 5% in the last 5 minutes. Source: logs.nginx_otel_logs. Check tiles 'Top 20 URLs by 5xx Errors' and 'Recent Error Logs' on the Nginx Overview (OTel Gateway) dashboard for root cause."
+    },
+
+    {
+      "id": "6a6bd41e1c35f993949db265",
+      "name": "Nginx (OTel Gateway) — 4xx Client Error Spike",
+      "_tile": "4xx Errors / min — tileId 6a57ea6e83b544f1e1102ee7 in mcp/otel_gateway_dashboard.json",
+      "_substitution": "NOT a port of Path B's second alert. Path B's second alert is 'Nginx — High P95 Latency', which has no Path C equivalent: the OTel gateway pipeline captures no request-time field (same structural gap already documented in F3's omitted latency rollup and F4's omitted P95 Latency tile), so a ported latency alert could never evaluate to anything but INSUFFICIENT_DATA. A 4xx client-error-rate alert was substituted as a second real, firable signal on data this pipeline actually has. Deployments running nginx's extended log format with $request_time should use Path B if a latency alert is required.",
+      "_description": "Fires when 4xx client errors exceed 10 per minute in any 5-minute window. Catches broken routes after a deploy and path-scanning bots. Tune the threshold to your normal 404 floor — sites with heavy bot traffic will sit well above 10/min at baseline.",
+      "source": "tile",
+      "dashboardId": "6a57ea6e83b544f1e1102eef",
+      "tileId": "6a57ea6e83b544f1e1102ee7",
+      "threshold": 10,
+      "thresholdType": "above",
+      "interval": "5m",
+      "channel": {
+        "type": "webhook",
+        "webhookId": "6a4d9cf46aea0c59da03fcb2"
+      },
+      "message": "Nginx (OTel Gateway) 4xx client errors exceeded 10 per minute. Source: logs.nginx_otel_logs. Check tile 'Top 20 Requested URLs' for a broken route or 'Top 20 Client IPs' for a scanner."
+    },
+
+    {
+      "id": "alert_dead_letter",
+      "name": "Nginx (OTel Gateway) — Parse Failures",
+      "_note": "Not implementable via clickstack_save_alert — same limitation as Path B: the dead letter is a local file (file/dead_letter exporter in otel-gateway.yaml), not a ClickHouse table, so no tile or saved search can be built over it.",
+      "_implementation": "Monitor via the collector's own internal telemetry: otel-gateway.yaml exposes Prometheus metrics per service.telemetry.metrics. Alert on the routing connector's dead-letter pipeline throughput.",
+      "_prometheus_rule": "alert: NginxOtelGatewayParseFailures\n  expr: increase(otelcol_exporter_sent_log_records_total{exporter=\"file/dead_letter\"}[5m]) > 0\n  for: 1m\n  annotations:\n    summary: Nginx OTel gateway log parse failures detected — log format may have changed."
+    }
+  ]
+}

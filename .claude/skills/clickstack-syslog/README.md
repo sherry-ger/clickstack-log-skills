@@ -5,22 +5,67 @@ End-to-end syslog ingestion for ClickStack Cloud, with an SSH Auth sub-variant.
 Invoke with: `set up syslog`, `ingest syslog logs`, `ssh auth logs`, `syslog clickstack`,
 or any similar phrase.
 
-**Status:** schema + all drafts authored; **nothing has been applied to or tested
-against live ClickHouse Cloud yet** — same starting point nginx and apache went
-through before their live validation pass. Treat every file here as correct in
-intent, not yet proven.
+**Status:** Path B's schema, dashboard, and alerts were applied to live ClickHouse
+Cloud and validated in Task D2 (both alerts confirmed firing). Path B's **ingestion
+configs remain unvalidated** — authored but never run against a live sender; their own
+headers say `UNTESTED`. Path C was built and validated end-to-end in Phase H: table,
+gateway config (both pipelines), 4 rollup MVs, 16-tile dashboard, and 2 alerts, all
+live-verified.
+
+---
+
+## Choose a path first
+
+This skill offers **two ingestion paths**. Both are live-validated, both are permanent
+options, and they coexist — separate tables, MVs, dashboards, and alert IDs, so you can
+run one or both. The skill asks which you want before creating anything.
+
+| | **Path B** — typed table (default) | **Path C** — OTel gateway |
+|---|---|---|
+| Table | `logs.syslog` | `logs.syslog_otel_logs` |
+| Parsed fields | dedicated typed columns | inside `LogAttributes Map(...)` |
+| Ingestion agent | Vector / Fluent Bit / Fluentd | OTel Collector (`otelcol-contrib`) |
+| Both variants | yes — two Vector configs | yes — two pipelines, one collector, one file |
+| Dashboard | 16 tiles | 16 tiles — **full parity** |
+| Alerts | 2 | 2 — **full parity, no substitution** |
+| `ORDER BY` locality | clusters by hostname/appname | cannot — they're map entries, not columns |
+| Ingestion config proven? | **no** (see Status above) | yes, end-to-end |
+| Pick it when | you want the fastest queries | you're standardizing on OTel Collector as the agent across log types |
+
+Unlike `clickstack-nginx`, syslog's Path C loses **no tiles and no alerts**. Its real
+costs are the missing typed columns and the loss of hostname/appname sort locality. That
+column loss is a hard constraint, not a tunable one: the OTel `clickhouse` exporter
+inserts a fixed 15-column list and validates the table with `DESC TABLE` at startup.
+
+**Path A (OTel Collector → the shared `otel_logs` table) was researched and shelved** —
+every log type would land in one shared table. `ingestion/otel-collector.yaml` and
+`schema/otel_materialized_cols.sql` remain in the repo for institutional memory, but the
+skill does not offer them. See `otel-native-migration-feasibility.md` and `spec.md` §2.
+Path C uses the same agent without the shared-table problem.
 
 ---
 
 ## What this skill creates
 
+### Path B
+
 | Resource | Detail |
 |----------|--------|
 | **ClickHouse table** | `logs.syslog` — one table for both wire-protocol syslog and the SSH Auth sub-variant |
 | **6 Materialized views** | 2 metadata rollups (HyperDX autocomplete) + 4 analytical rollups |
-| **Ingestion configs** | Vector (recommended, two variants), Fluent Bit, Fluentd, OTel Collector |
+| **Ingestion configs** | Vector (recommended, two variants), Fluent Bit, Fluentd |
 | **Dashboard** | "Syslog Overview" — 16 tiles: 11 general + 5 SSH Auth section |
 | **Alerts** | Error Rate >5% and SSH Brute-Force (>50 failed logins/5min) |
+
+### Path C
+
+| Resource | Detail |
+|----------|--------|
+| **ClickHouse table** | `logs.syslog_otel_logs` — the OTel exporter's fixed 15 columns, both variants |
+| **4 Materialized views** | analytical rollups only; no metadata rollups (attributes already live in an indexed map) |
+| **Ingestion config** | `otel-gateway.yaml` — one collector, two pipelines (`syslog` TCP + `file_log` tail) |
+| **Dashboard** | "Syslog Overview (OTel Gateway)" — 16 tiles, full parity |
+| **Alerts** | Error Rate >5% and SSH Brute-Force (>50 failed logins/5min) — full parity |
 
 **Not automated — a required manual step (same as nginx/apache):** registering
 `logs.syslog` as a HyperDX data source, so it shows up in the **Search** tab. The
@@ -161,24 +206,69 @@ nginx/apache's `fluent-bit.conf`) — not provided as a separate file here.
 fluentd -c .claude/skills/clickstack-syslog/ingestion/fluentd.conf
 ```
 
-### Path A — OTel Collector (trace correlation, wire-protocol only)
+### Path C — OTel Collector gateway (both variants, one config)
 
 ```bash
-export CLICKSTACK_OTLP_ENDPOINT=https://abc123.us-east-1.aws.clickhouse.cloud:4318
+export CLICKHOUSE_HOST=abc123.us-east-1.aws.clickhouse.cloud
 export CLICKHOUSE_USER=default
 export CLICKHOUSE_PASSWORD=<password>
 export SYSLOG_LISTEN_ADDR=0.0.0.0:6514
+export SYSLOG_TIMEZONE=Local            # see the timezone warning below
+export SSH_AUTH_LOG_PATH=/var/log/auth.log
 
-otelcol-contrib --config .claude/skills/clickstack-syslog/ingestion/otel-collector.yaml
+otelcol-contrib --config .claude/skills/clickstack-syslog/ingestion/otel-gateway.yaml
 ```
-Path A writes to `otel_logs`, not `logs.syslog`. The materialized columns
-(`schema/otel_materialized_cols.sql`) use their own generic names (not shared
-with nginx/apache — different domain) but follow the same unprefixed-naming
-principle for future syslog-family skills to reuse.
+
+One collector, two pipelines, one table — a `syslog` receiver for the TCP listener and a
+`file_log` receiver for the auth-log tail, distinguished by `ServiceName`
+(`syslog` / `ssh-auth`). Running only one variant means deleting the other pipeline from
+`service.pipelines`, not running a second collector.
+
+**Requirements and gotchas, all found during live validation:**
+
+- Needs the **contrib** distro; validated on **0.156.0**. Note `file_log` is the current
+  name — `filelog` is a deprecated alias that logs a startup warning.
+- **The table must exist before the collector starts.** `create_schema: false` means the
+  exporter won't create it and hard-fails at startup on a missing or mismatched table.
+- Writes over HTTPS **:8443**, the same interface `mcp-clickhouse` uses.
+- The attribute mapping was built by observing the receiver's real output, not from docs:
+  it emits `proc_id`/`msg_id` (snake_case), a numeric `facility` plus a separate
+  `facility_text` name (the reverse of Path B's naming, so the config swaps them), and
+  **no `severity_code` at all** — that's derived as `priority - facility*8`. The receiver
+  also sets its own `SeverityText`/`SeverityNumber` using syslog-native values (`crit`/18)
+  that conflict with `common/COMMON.md` §4, so the config overrides them.
+
+> **⚠ Timezone: the two pipelines disagree by default.** RFC 3164 timestamps carry no
+> timezone. The `syslog` receiver reads them as **UTC**; `file_log`'s parser reads them as
+> **local**. On a non-UTC host that puts the two pipelines hours apart for the same
+> instant and pushes wire data outside every recent-window alert. Set `SYSLOG_TIMEZONE`
+> deliberately — `Local` matches the SSH pipeline. Not applicable to RFC 5424.
+
+> **⚠ Replaying old logs silently destroys them.** The receiver back-dates a
+> year-less BSD timestamp to the most recent *past* occurrence. Combined with the table's
+> 30-day TTL, replaying an archive inserts every row and ClickHouse then drops the whole
+> part immediately — while the exporter, the collector logs, and
+> `otelcol_exporter_sent_log_records` all report success. Verified live: 20 rows in, 0
+> rows left, no error anywhere. Raise or drop the TTL **before** any historical backfill.
+
+**Dead letter:** the `routing` connector sends unparseable lines to a local file with
+`Body` intact. It catches both pipelines — the syslog receiver emits a no-attribute record
+for a line missing `<PRI>`, and `file_log`'s regex parser does the same for a non-match.
+
+### Path A — OTel Collector → shared `otel_logs` (shelved, not offered)
+
+`ingestion/otel-collector.yaml` and `schema/otel_materialized_cols.sql` target ClickStack's
+managed OTLP endpoint and the **shared** `otel_logs` table. Feasible and officially
+supported, but deliberately rejected: every log type would land in one table. Kept for
+institutional memory; **not** presented as an option by the skill. Full research in
+`otel-native-migration-feasibility.md`; decision in `spec.md` §2.
+
+Note Path C does **not** inherit Path A's cross-log-type search or trace-correlation
+benefit — same `Body`+`LogAttributes` shape, but a per-log-type table.
 
 ---
 
-## Dashboard — Syslog Overview (16 tiles)
+## Dashboard — Syslog Overview (16 tiles, both paths)
 
 | Section | Tiles |
 |---------|-------|
@@ -188,6 +278,20 @@ principle for future syslog-family skills to reuse.
 
 SSH Auth tiles filter on `appname = 'sshd'` and will show empty for deployments
 without SSH Auth ingestion active — that's expected, not a bug.
+
+**Path C is at full parity: all 16 tiles, none omitted** (unlike `clickstack-nginx`'s
+Path C, which loses two). Its tiles read `LogAttributes['hostname' | 'appname' | 'message']`
+instead of typed columns, and the SSH tiles keep the same `regexpExtract`/`multiIf`
+query-time extraction. Rollup-backed tiles still read a real typed `severity_code` column
+off the MVs.
+
+**Why the rollups keep `severity_code` rather than using `SeverityNumber`:** the core
+`SeverityNumber` column is generally the better source on Path C (no map lookup, no cast),
+and `SeverityNumber >= 17` is exactly equivalent to `severity_code <= 3`. But
+`common/COMMON.md` §4 collapses two raw codes into one number (0 EMERG and 1 ALERT → 21;
+2 CRIT and 3 ERR → 17), and two tiles need the finer scale — "Critical/Emergency Count"
+(`severity_code <= 2`) and "Severity Distribution" (`GROUP BY severity_code`). So the raw
+code is carried in the map and the rollups key on it.
 
 ### HyperDX limitations
 
@@ -200,6 +304,9 @@ in-dashboard dropdowns).
 
 ## Alerts
 
+Identical on both paths — **full parity, no substitution needed** (unlike
+`clickstack-nginx`'s Path C, where the P95 latency alert had no equivalent):
+
 | Alert | Condition | Window |
 |-------|-----------|--------|
 | High Error Rate | > 5% of events at severity_code <= 3 (EMERG/ALERT/CRIT/ERR) | 5 minutes |
@@ -211,16 +318,31 @@ under. For a true per-host threshold (the original design intent per
 `prompt_plan.md`), watch "Top Attacking IPs" during an active spike or create
 one alert per host manually.
 
+Both paths also document a **parse-failure** alert that can't be built through ClickStack
+at all: the dead letter is a local file, not a table, so no tile or saved search can be
+built over it. Each alerts file carries a Prometheus rule instead.
+
+**If you live-fire these to prove they work**, two things that cost time otherwise:
+HyperDX evaluates on FIXED clock-aligned windows (not a rolling last-N-minutes), so test
+data must be clustered inside one window and kept flowing — a single batch ages out
+between ticks. And on Path C the error-rate alert needs wire-protocol data: SSH failures
+derive `severity_code` 4 (WARN), so they inflate the denominator without touching the
+numerator and can't raise the error rate on their own.
+
 Webhook wiring: call `clickstack_get_webhook` to list available destinations, then
-set `webhookId` in `mcp/alerts.json` before executing `clickstack_save_alert`.
+set `webhookId` in the path's alerts file before executing `clickstack_save_alert`. There
+is no API to create a webhook destination — that's a one-time manual step in the HyperDX
+UI (`spec.md` Known Gaps §8).
 
 ---
 
 ## Data source registration (required for Search)
 
 Same situation as clickstack-nginx/apache: dashboards/alerts work immediately via
-`connectionId`, but HyperDX's Search tab needs `logs.syslog` registered as a
-source. **Currently no working way to automate this** — no MCP tool, and the
+`connectionId`, but HyperDX's Search tab needs the table registered as a
+source. **This is per-table, so running both paths means two registrations** —
+`logs.syslog` and `logs.syslog_otel_logs`. **Currently no working way to automate this** —
+no MCP tool, and the
 documented REST path (`POST /api/v2/sources`) 404s against this managed ClickStack
 service today (likely a bug or rollout gap, not permanent — see
 `setup/data_source_registration.md`, which also documents that the manual UI path
@@ -228,10 +350,18 @@ itself is confirmed fully functional). For now, this is a manual, one-time UI st
 
 1. Open the HyperDX UI (ClickHouse Cloud console → your service → the ClickStack/HyperDX tab)
 2. **Team Settings → Sources** (or **Data Sources**) → **Add Source**
-3. Database `logs`, table `syslog`
+3. Database `logs`, table `syslog` (Path B) or `syslog_otel_logs` (Path C)
 4. Key columns: Timestamp → `Timestamp`, Body → `Body`, Severity Text → `SeverityText`,
-   **Service Name → `appname`** (NOT `ServiceName` — see note below)
+   **Service Name → `appname`** on Path B (NOT `ServiceName` — see note below)
 5. Save
+
+**Path C differs on the Service Name mapping.** `appname` is not a column on
+`logs.syslog_otel_logs` — it's a `LogAttributes` entry — so it can't be selected as a key
+column. Map **Service Name → `ServiceName`** there, accepting that it carries the pipeline
+label (`syslog` / `ssh-auth`) rather than the emitting program. Program-level filtering is
+still available via `LogAttributes['appname']` in queries, which every dashboard tile
+already uses. This is a concrete, if minor, cost of Path C's map-based schema: the Search
+tab's Service Name facet becomes less useful for syslog than it is on Path B.
 
 **Why `appname`, not `ServiceName` (unlike nginx/apache):** nginx/apache's `ServiceName` column
 genuinely identifies the emitting instance (set via an env var per deployment), so it's the right
@@ -258,12 +388,18 @@ field.
 
 ## Manual execution (no MCPs)
 
-1. **Schema:** run `schema/custom_table.sql` then `schema/rollup_mvs.sql` in the
-   ClickHouse Cloud SQL editor.
-2. **Dashboard:** create "Syslog Overview" in HyperDX UI using `mcp/dashboard.json`
-   as a reference (replace `<connectionId>` placeholders first).
-3. **Alerts:** create alerts in HyperDX UI using `mcp/alerts.json` as reference.
-4. **Ingestion:** deploy the chosen config file(s) with env vars set.
+Use the file set for your path:
+
+| Step | Path B | Path C |
+|------|--------|--------|
+| 1. Schema | `schema/custom_table.sql`, then `schema/rollup_mvs.sql` | `schema/otel_gateway_table.sql`, then `schema/otel_gateway_rollup_mvs.sql` |
+| 2. Dashboard | `mcp/dashboard.json` → "Syslog Overview" | `mcp/otel_gateway_dashboard.json` → "Syslog Overview (OTel Gateway)" |
+| 3. Alerts | `mcp/alerts.json` | `mcp/otel_gateway_alerts.json` |
+| 4. Ingestion | `ingestion/vector.yaml` + `vector-ssh-auth.yaml` (or fluent-bit / fluentd) | `ingestion/otel-gateway.yaml` (both variants) |
+
+Run the SQL in the ClickHouse Cloud SQL editor; build the dashboard and alerts in the
+HyperDX UI from the JSON files (replace `<connectionId>` placeholders first). On Path C
+the schema step is not optional-ordered — the table must exist before the collector starts.
 
 ---
 
@@ -272,17 +408,29 @@ field.
 After ingestion starts:
 
 ```sql
--- Confirm rows are arriving
+-- Confirm rows are arriving (substitute syslog_otel_logs on Path C)
 SELECT count(), max(Timestamp) FROM logs.syslog;
 
 -- Confirm MVs are populated
-SELECT name, count() AS rows FROM system.tables
+SELECT name, engine FROM system.tables
 WHERE database = 'logs' AND name LIKE 'syslog%';
+```
+
+**Path C only — confirm both pipelines landed and their clocks agree.** A large gap
+between the two `max(Timestamp)` values means `SYSLOG_TIMEZONE` is set wrong (see the
+timezone warning above), not that one pipeline is down:
+
+```sql
+SELECT ServiceName, count(), min(Timestamp), max(Timestamp)
+FROM logs.syslog_otel_logs GROUP BY ServiceName;
 ```
 
 Run `test/validate.sql` for general tiles and `test/validate_ssh.sql` for the SSH
 Auth section via `mcp-clickhouse run_query` to validate each dashboard tile
-independently. Full-text search test:
+independently. **Both are written against Path B's typed columns** — on Path C, translate
+each to `LogAttributes['...']` with explicit casts; the tile SQL in
+`mcp/otel_gateway_dashboard.json` is the working reference for every field mapping.
+Full-text search test (identical on both paths — `Body` holds the raw line either way):
 
 ```sql
 SELECT count() FROM logs.syslog
@@ -301,12 +449,23 @@ extraction logic needs realistic message text to validate meaningfully.
 - **RFC 5424 senders:** switch the RFC version in Step 2, and for Fluent Bit
   change the `[INPUT]` Parser directive to `syslog-rfc5424`. Fluentd's built-in
   `syslog` input covers RFC 3164 only — switch to Vector or Fluent Bit for 5424
-  if you don't already run Fluentd.
+  if you don't already run Fluentd. On Path C set `SYSLOG_PROTOCOL=rfc5424`; that also
+  makes `SYSLOG_TIMEZONE` irrelevant (5424 timestamps carry an offset) and adds `msg_id`,
+  `version`, and `structured_data` to `LogAttributes`.
 - **Longer retention for SSH Auth:** edit the TTL interval in `custom_table.sql`
-  — security-relevant logs often need longer retention than general syslog.
+  (Path B) or `otel_gateway_table.sql` (Path C) — security-relevant logs often need
+  longer retention than general syslog. On Path C this doubles as protection against the
+  silent-replay-loss trap described above.
 - **journald / auditd:** if a future skill covers these, it can reuse
   `otel_materialized_cols.sql`'s unprefixed key names (`hostname`, `appname`,
-  `facility`, ...) directly per the naming principle established here.
+  `facility`, ...) directly per the naming principle established here. On Path C the same
+  key names are already what `otel-gateway.yaml` writes into `LogAttributes`, so a
+  journald/auditd pipeline landing in its own `<type>_otel_logs` table would be
+  query-compatible with syslog's tiles.
 - **Per-host brute-force alerting:** the current alert is aggregate-only; for
   true per-host thresholds, create one alert per known host manually, or extend
-  `syslog_by_host_per_min` with a dedicated `failed_ssh_logins` column and MV.
+  `syslog_by_host_per_min` (Path B) / `syslog_otel_by_host_per_min` (Path C) with a
+  dedicated `failed_ssh_logins` column and MV.
+- **Add Path C for another log type:** apache and json-generic each need their own
+  `<type>_otel_logs` table plus an additional pipeline on the same collector —
+  deliberately deferred to a future phase, see `spec.md`'s Path C adoption plan.

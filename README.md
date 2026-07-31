@@ -10,9 +10,9 @@ alerts, all via MCP.
 
 | Skill | Status | Invoke with |
 |-------|--------|-------------|
-| `clickstack-nginx` | ✅ complete, live-validated | "set up nginx logs" |
+| `clickstack-nginx` | ✅ complete, live-validated — **two paths** (typed table + OTel gateway) | "set up nginx logs" |
 | `clickstack-apache` | ✅ complete, live-validated | "ingest apache logs" |
-| `clickstack-syslog` | ✅ complete, live-validated (incl. SSH Auth sub-variant) | "set up syslog" |
+| `clickstack-syslog` | ✅ complete, live-validated (incl. SSH Auth sub-variant) — **two paths** (typed table + OTel gateway) | "set up syslog" |
 | `clickstack-json-generic` | ✅ complete, live-validated | "ingest json logs" |
 
 "Live-validated" means schema, dashboard, and alerts were applied to real
@@ -58,25 +58,50 @@ looks like a bug in the managed ClickStack API, not an intentional limitation.
          │
          │  Direct insert (HTTPS :8443)
          │
-┌────────┴──────────────────────────────────┐
-│          Ingestion Layer                  │
-│                                           │
-│  ┌────────┐  ┌───────────┐  ┌──────────┐  │
-│  │ Vector │  │ Fluent Bit│  │ Fluentd  │  │
-│  └────────┘  └───────────┘  └──────────┘  │
-│          (user-deployed)                  │
-└───────────────────────────────────────────┘
+┌────────┴──────────────────────────────────────────────────┐
+│          Ingestion Layer                                  │
+│                                                           │
+│  Path B                              Path C               │
+│  ┌────────┐ ┌───────────┐ ┌────────┐ ┌─────────────────┐  │
+│  │ Vector │ │ Fluent Bit│ │Fluentd │ │ OTel Collector  │  │
+│  └────────┘ └───────────┘ └────────┘ │ (gateway)       │  │
+│       │           │           │      └─────────────────┘  │
+│       ▼           ▼           ▼               ▼           │
+│   logs.<type>  (typed columns)      logs.<type>_otel_logs │
+│                                     (Body + LogAttributes)│
+│          (user-deployed)                                  │
+└───────────────────────────────────────────────────────────┘
 ```
 
-Each skill picks between two schema strategies depending on the log type:
+### Ingestion paths
 
-- **Path B (custom table)** — nginx, apache, syslog: hand-typed columns per
-  known field, `LogAttributes Map(...)` for overflow. Best query performance.
-- **Path B (generic table)** — json-generic: one fixed table,
-  `LogAttributes JSON` (ClickHouse's native semi-structured type) absorbs an
-  entire unknown schema, auto-split into typed sub-columns.
-- **Path A (OTel-native)** — all skills also support writing to the shared
-  `otel_logs` table via an OTel Collector, for trace correlation.
+Two live, supported paths. Both write to a **dedicated per-log-type table** — never a shared one.
+
+- **Path B (dedicated typed table)** — Vector / Fluent Bit / Fluentd → hand-typed columns per
+  known field. Best query performance. Available in all four skills.
+  - *nginx, apache, syslog:* typed columns per known field, `LogAttributes Map(...)` for overflow.
+  - *json-generic:* one fixed table where `LogAttributes JSON` (ClickHouse's native
+    semi-structured type) absorbs an entire unknown schema, auto-split into typed sub-columns.
+- **Path C (dedicated OTel-shaped table)** — one OTel Collector gateway, one pipeline per log
+  type, each ending in its own `clickhouse` exporter pointed at that type's own
+  `<type>_otel_logs` table. Parsed fields live in `LogAttributes Map(...)`, not typed columns —
+  a hard constraint of the exporter's fixed `INSERT` column list, not a design choice. Pick it
+  when you want to standardize on OTel Collector as the ingestion agent across log types.
+  **Live-validated for `clickstack-nginx` and `clickstack-syslog` today**; apache and
+  json-generic repeat the same pattern in a future phase.
+  - Parity varies by log type and is documented per skill: nginx's Path C drops 2 of 20
+    tiles and substitutes one alert (no latency data in that pipeline), while syslog's
+    reaches full 16-tile, both-alert parity. Syslog also proves the multi-pipeline shape —
+    one collector running a `syslog` TCP receiver and a `file_log` tail into one table.
+
+**Path A (OTel-native, shared `otel_logs` table) was researched and shelved — not offered.**
+Writing every log type through ClickStack's managed OTLP endpoint into the one shared `otel_logs`
+table is feasible and officially supported, but was rejected: everything from every log type
+lands in a single table, which is a known bad outcome to manage. The research is preserved in
+`otel-native-migration-feasibility.md` and the decision in `spec.md` §2; the Path A config files
+remain in the nginx skill for institutional memory but the skill does not present them as an
+option. Note Path C does *not* inherit Path A's cross-log-type search or trace-correlation
+benefit — it has the same `Body`+`LogAttributes` shape, just per-log-type tables.
 
 Every skill's core columns (`Timestamp`, `TraceId`, `SpanId`, `SeverityText`,
 `SeverityNumber`, `ServiceName`, `Body`, `LogAttributes`) are identical in name,
@@ -145,15 +170,21 @@ itself via the connected MCP servers.
 # (in Claude Code): "set up clickstack"
 
 # 2. Run any log skill — it interviews you, then builds everything
+#    (nginx and syslog ask which ingestion path you want first — B, C, or both)
 # (in Claude Code): "set up nginx logs"
 # (in Claude Code): "ingest apache logs"
 # (in Claude Code): "set up syslog"
 # (in Claude Code): "ingest json logs"
 
 # 3. Deploy the generated ingestion config on your log-producing host
+#    Path B:
 vector --config .claude/skills/clickstack-nginx/ingestion/vector.yaml
+#    Path C (nginx and syslog today):
+otelcol-contrib --config .claude/skills/clickstack-nginx/ingestion/otel-gateway.yaml
+otelcol-contrib --config .claude/skills/clickstack-syslog/ingestion/otel-gateway.yaml
 
 # 4. Register the table as a HyperDX data source (manual, see "Known gap" above)
+#    One registration per table — running both nginx paths means two
 # ClickHouse Cloud console → your service → ClickStack/HyperDX tab →
 # Team Settings → Sources → Add Source
 ```
@@ -192,6 +223,13 @@ Every `clickstack-*` skill directory follows the same internal shape:
 Bit/Fluentd/OTel Collector configs), `mcp/` (dashboard + alert definitions),
 `test/` (sample data + validation queries), `SKILL.md` (the assistant-facing
 runbook), `README.md` (the human-facing reference).
+
+In `clickstack-nginx` and `clickstack-syslog`, files carrying both paths are distinguished
+by an `otel_gateway_` prefix — `schema/otel_gateway_table.sql`,
+`schema/otel_gateway_rollup_mvs.sql`, `ingestion/otel-gateway.yaml`,
+`mcp/otel_gateway_dashboard.json`, `mcp/otel_gateway_alerts.json` are Path C; the
+unprefixed equivalents are Path B. The similarly-named `ingestion/otel-collector.yaml` is
+the **shelved Path A** config, not Path C.
 
 ## Contributing a new log type
 

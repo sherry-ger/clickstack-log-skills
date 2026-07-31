@@ -179,11 +179,13 @@ INDEX idx_lower_body lower(Body) TYPE text(tokenizer = 'splitByNonAlpha')
 ```
 This is a hard requirement, not a default that individual skills can opt out of.
 
-### 2. Two ingestion paths per log type
+### 2. Three ingestion paths per log type
 
-**Path A — OTel-native:** Logs flow through OTel Collector → standard `otel_logs` table. Raw line in `Body`, parsed fields in `LogAttributes` map. Optionally, materialized columns extract high-value fields from maps for faster queries.
+**Path A — OTel-native (shared table):** Logs flow through OTel Collector → ClickStack's managed OTLP endpoint → the standard, shared `otel_logs` table. Raw line in `Body`, parsed fields in `LogAttributes` map. **Researched 2026-07-08, shelved 2026-07-15 — not pursued.** Feasible and officially supported (see `otel-native-migration-feasibility.md`), but rejected because every log type would land in one shared table — ruled out on the project owner's past experience that this becomes hard to manage. Documented here for institutional memory only; not offered as a skill option.
 
-**Path B — Custom direct-to-ClickHouse:** Logs flow through Vector/Fluent Bit/Fluentd → dedicated table (e.g., `logs.nginx_access`). Raw line in `Body`, parsed fields as dedicated typed columns. Better query performance and compression, but no automatic OTel trace correlation.
+**Path B — Custom direct-to-ClickHouse:** Logs flow through Vector/Fluent Bit/Fluentd → dedicated table (e.g., `logs.nginx_access`). Raw line in `Body`, parsed fields as dedicated typed columns. Better query performance and compression, but no automatic OTel trace correlation. Live and validated for all four current skills.
+
+**Path C — OTel Collector gateway, per-log-type dedicated table:** A single OTel Collector (one pipeline per log type) → each log type's *own* OTel-shaped table (e.g., `logs.nginx_otel_logs`, `logs.apache_otel_logs`, ...) via a separate `clickhouse` exporter instance per pipeline — never the shared `otel_logs`. **Hard constraint, confirmed 2026-07-15 against the exporter's own README/source (`opentelemetry-collector-contrib/exporter/clickhouseexporter`):** the exporter's `INSERT` statement uses a fixed column list — `Timestamp`, `TraceId`, `SpanId`, `TraceFlags`, `SeverityText`, `SeverityNumber`, `ServiceName`, `Body`, `ResourceSchemaUrl`, `ResourceAttributes` (Map), `ScopeSchemaUrl`, `ScopeName`, `ScopeVersion`, `ScopeAttributes` (Map), `LogAttributes` (Map). `logs_table_name` only renames the *table*; the *columns* must match this list exactly (`create_schema: false` lets you own indexes/TTL/partitioning, not the column set). So Path C tables have the same `Body`+`LogAttributes`-map shape as `otel_logs` — parsed fields are **not** typed columns — but each log type gets its own table, not a shared one. Motivation is standardizing on OTel Collector as the ingestion agent across log types, not chasing `otel_logs`'s cross-log-type search/trace-correlation benefit (Path C does not get that either). **Live and validated for `clickstack-nginx` and `clickstack-syslog` as of 2026-07-30; apache/json-generic deferred to a future phase.** See "Path C (OTel Collector Gateway) Adoption Plan" below.
 
 ### 3. Schema conventions (aligned with ClickStack `otel_logs`)
 
@@ -300,6 +302,79 @@ This doesn't mean Path B tables should be merged or that every skill must ship
 Path A support — it means that when two skills *do* independently need the same
 concept, they should already agree on what to call it, so a future common-schema
 effort (Path A adoption, or anything else) isn't blocked re-litigating names.
+
+## Path C (OTel Collector Gateway) Adoption Plan
+
+All three ingestion paths (§2) are **permanent, coexisting options** for every
+skill — Path B (dedicated typed table via Vector/Fluent Bit/Fluentd) and Path C
+(dedicated OTel-shaped table via an OTel Collector gateway) are both real,
+supported choices; Path A is documented but deliberately not pursued (§2). Path C
+replaces the earlier Path-A-based plan in this section after the OTLP-endpoint/
+shared-table approach was rejected 2026-07-15 (everything landing in one table was
+a known bad outcome from past experience) — see `otel-native-migration-feasibility.md`
+for the original Path A research, kept for history, not superseded in place.
+
+- **Pilot: nginx → `logs.nginx_otel_logs` — ✅ COMPLETE, live-validated 2026-07-30.**
+  Chosen as the reference implementation for the same reason nginx was Path B's pilot
+  — see `prompt_plan.md` Phase F for the task breakdown and every bug found during
+  validation. All six artifacts done: table (F1), gateway config (F2), 3 map-based
+  rollup MVs (F3), 18-tile "Nginx Overview (OTel Gateway)" dashboard (F4), 2
+  live-fire-validated alerts (F5), and skill/docs exposure so users can pick
+  Path B / Path C / both (F6). Two structural parity gaps, documented rather than
+  faked: **no latency** anywhere on Path C (no rollup, tile, or alert — neither the
+  gateway regex nor nginx's combined format captures a request-time field; a
+  4xx-spike alert substitutes for Path B's P95 alert) and **no Top Countries tile**
+  (GeoIP is a commented-out `geoip` processor writing different key names than
+  Vector's).
+- **Second: syslog → `logs.syslog_otel_logs` — ✅ COMPLETE, live-validated 2026-07-30.**
+  See `prompt_plan.md` Phase H. All six artifacts done: table (H1), gateway config (H2),
+  4 map-based rollup MVs (H3), 16-tile "Syslog Overview (OTel Gateway)" dashboard (H4),
+  2 live-fire-validated alerts (H5), and skill/docs exposure (H6). **Full 16-tile and
+  both-alert parity with Path B — no omissions, no substitutions**, better than nginx's.
+  Its Path C costs are narrower: no typed columns (hence no `ORDER BY` locality on
+  `hostname`/`appname`), and the HyperDX Search "Service Name" facet must map to
+  `ServiceName` (the pipeline label) rather than Path B's `appname` (the emitting
+  program), since `appname` isn't a column.
+  - **Extends the Path C design to multi-receiver log types.** nginx was one `filelog`
+    receiver; syslog needs a `syslog` TCP listener *and* a `file_log` tail of
+    `/var/log/auth.log` (no `<PRI>`, so the syslog receiver rejects it), both landing in
+    one table separated by `ServiceName`. "One gateway, one pipeline per log type"
+    generalizes to "one gateway, N pipelines per log type" without changing the model.
+  - **Two operational traps found live, applicable to every future Path C table:**
+    replaying logs older than the table's TTL inserts them and ClickHouse drops the whole
+    part immediately with *every* layer reporting success (raise the TTL before
+    backfilling); and RFC 3164's timezone-less timestamps are read as UTC by the `syslog`
+    receiver but as local by `file_log`, silently skewing pipelines on a non-UTC host.
+- **Apache and json-generic Path C work: deferred to a future phase, intentionally not
+  started.** Each repeats the proven pattern — its own `<type>_otel_logs` table with the
+  same fixed 15 columns, its own map-based rollup MVs, dashboard, and alerts, and one
+  additional pipeline on the same collector. Both remain fully live on Path B, which
+  neither Phase F nor Phase H touched.
+- **One OTel Collector, one pipeline per log type.** Each pipeline: `filelog`
+  receiver (or another OTel receiver) → parsing (regex/OTTL, reusing the logic
+  already authored in each skill's existing `otel-collector.yaml`) → `resource`
+  processor sets `ServiceName` → a dedicated `clickhouse` exporter instance with
+  `create_schema: false` and `logs_table_name` pointed at that log type's own
+  table. No routing connector fans logs into a shared destination — the whole
+  point is that nginx's pipeline never touches apache's table or vice versa.
+- **Definition of done (per skill):** full parity with that skill's existing Path B
+  setup — ingestion live into `<type>_otel_logs`, indexes (owned via
+  `create_schema: false`, following this project's D5 conventions — no
+  `GRANULARITY` on `text()` indexes, explicit `bloom_filter(0.01)`, bounded
+  `set(N)`), rollup MVs (map-based, since Path C has no typed columns — same
+  querying pattern as json-generic's `LogAttributes` access), a dashboard, and
+  alerts, all **live-validated against ClickHouse Cloud** (real data in, alerts
+  fire) — not just "data is queryable."
+- **Known, accepted tradeoff:** Path C tables use the exporter's fixed
+  `Body`/`LogAttributes`-map shape, not typed columns — no `remote_addr IPv4`,
+  `status UInt16`, etc. the way Path B's `logs.nginx_access` has. This is a hard
+  constraint of the `clickhouse` exporter itself (§2), not a design choice this
+  project can tune away. Anyone needing typed-column query performance should use
+  Path B; Path C's value is standardizing the ingestion agent, not schema fidelity.
+- **Coexistence, not replacement:** Path C artifacts (table, rollup MVs, dashboard,
+  alerts) get distinct names/IDs alongside Path B's — nothing already live on
+  Path B is modified or removed. A skill run should let the user choose Path B,
+  Path C, or both.
 
 ## Ingestion Tool Matrix
 
