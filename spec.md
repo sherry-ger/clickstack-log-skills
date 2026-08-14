@@ -87,9 +87,6 @@ CLICKHOUSE_SEND_RECEIVE_TIMEOUT=120
 
 ### ClickStack MCP
 
-**Confirmed live setup (Phase B, 2026-07-07):** the **managed** ClickStack MCP —
-ClickHouse Cloud's own hosted proxy, not a self-hosted HyperDX instance.
-
 **Endpoint:** `https://mcp.clickhouse.cloud/clickstack`
 
 **Transport:** HTTP
