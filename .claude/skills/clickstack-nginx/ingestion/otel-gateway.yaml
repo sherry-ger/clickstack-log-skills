@@ -31,7 +31,7 @@
 #                                            └─(unparsed)─► file  → dead letter log
 #
 # Required environment variables:
-#   CLICKHOUSE_HOST      e.g. r8fc2baa03.us-west-2.aws.clickhouse.cloud
+#   CLICKHOUSE_HOST      e.g. abc123.us-east-1.aws.clickhouse.cloud
 #   CLICKHOUSE_USER      ClickHouse Cloud username
 #   CLICKHOUSE_PASSWORD  ClickHouse Cloud password
 #   NGINX_LOG_PATH        path to nginx access log (e.g. /var/log/nginx/access.log)

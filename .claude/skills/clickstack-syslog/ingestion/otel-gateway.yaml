@@ -108,7 +108,7 @@
 #   tools/otelcol/otelcol-contrib --config otel-gateway.yaml
 #
 # Required environment variables:
-#   CLICKHOUSE_HOST      e.g. r8fc2baa03.us-west-2.aws.clickhouse.cloud
+#   CLICKHOUSE_HOST      e.g. abc123.us-east-1.aws.clickhouse.cloud
 #   CLICKHOUSE_USER      ClickHouse Cloud username
 #   CLICKHOUSE_PASSWORD  ClickHouse Cloud password
 # Optional:
