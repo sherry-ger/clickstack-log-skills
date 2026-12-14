@@ -18,12 +18,19 @@
 #   CLICKHOUSE_PASSWORD  your ClickHouse Cloud password
 #
 # Optional environment variables:
-#   SYSLOG_LISTEN_ADDR   default: 0.0.0.0:6514  (TCP; use SYSLOG_MODE=udp for UDP)
+#   SYSLOG_LISTEN_ADDR   default: 127.0.0.1:6514  (TCP; use SYSLOG_MODE=udp for UDP)
 #   SYSLOG_MODE          default: tcp  (tcp | udp)
 #   SYSLOG_SERVICE_NAME  default: syslog  (ServiceName column in HyperDX)
 #
 # Point your senders at this host:port. rsyslog example (/etc/rsyslog.d/50-clickstack.conf):
 #   *.* @@<this-host>:6514   # @@ = TCP, @ = UDP
+#
+# SECURITY: the listener binds to 127.0.0.1 by default. Syslog over TCP has no
+# authentication, so anyone who can reach this port can inject log lines, e.g.
+# forged sshd entries that trigger or mask the brute-force alert. To accept
+# remote senders, bind to a PRIVATE interface address only, never a public one,
+# and prefer TLS (see the README's "Network exposure" section). Port 6514 is
+# the IANA syslog-over-TLS port, but this listener is plaintext unless TLS is set.
 #
 # UNTESTED — authored, not yet run against a live syslog sender or ClickHouse
 # Cloud. Vector's `syslog` source field names below are per Vector's documented
@@ -46,7 +53,7 @@ sources:
   syslog_in:
     type: syslog
     mode: "${SYSLOG_MODE:-tcp}"
-    address: "${SYSLOG_LISTEN_ADDR:-0.0.0.0:6514}"
+    address: "${SYSLOG_LISTEN_ADDR:-127.0.0.1:6514}"
 
 # -----------------------------------------------------------------------------
 # TRANSFORM: map Vector's parsed syslog fields → schema column names.

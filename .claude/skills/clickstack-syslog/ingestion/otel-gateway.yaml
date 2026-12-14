@@ -113,7 +113,8 @@
 #   CLICKHOUSE_PASSWORD  ClickHouse Cloud password
 # Optional:
 #   SYSLOG_PROTOCOL      rfc3164 (default) | rfc5424
-#   SYSLOG_LISTEN_ADDR   default 0.0.0.0:6514
+#   SYSLOG_LISTEN_ADDR   default 127.0.0.1:6514
+#   SYSLOG_TLS_CERT / SYSLOG_TLS_KEY / SYSLOG_TLS_CLIENT_CA   only for the TLS variant
 #   SYSLOG_TIMEZONE      default UTC — IANA zone for RFC 3164's timezone-less
 #                        timestamps. See the receiver block; the default differs
 #                        from the SSH pipeline's behaviour, so set it explicitly.
@@ -165,7 +166,22 @@ receivers:
     # for them.
     location: ${env:SYSLOG_TIMEZONE:-UTC}
     tcp:
-      listen_address: ${env:SYSLOG_LISTEN_ADDR:-0.0.0.0:6514}
+      # SECURITY: the listener binds to 127.0.0.1 by default. Syslog over TCP has no
+      # authentication, so anyone who can reach this port can inject log lines, e.g.
+      # forged sshd entries that trigger or mask the brute-force alert. To accept
+      # remote senders, bind to a PRIVATE interface address only, never a public one,
+      # and prefer TLS (see the README's "Network exposure" section). Port 6514 is
+      # the IANA syslog-over-TLS port, but this listener is plaintext unless TLS is set.
+      listen_address: ${env:SYSLOG_LISTEN_ADDR:-127.0.0.1:6514}
+      # TLS variant (verified on 0.167.0): uncomment to require TLS. Senders
+      # then need TLS too, e.g. rsyslog's gtls driver or syslog-ng's tls().
+      # tls:
+      #   cert_file: ${env:SYSLOG_TLS_CERT}
+      #   key_file:  ${env:SYSLOG_TLS_KEY}
+      #   # Optional mutual TLS: only senders with a cert signed by this CA may
+      #   # connect. Use client_ca_file, NOT ca_file; since 0.167 a server TLS
+      #   # block with ca_file but no client_ca_file is rejected at startup.
+      #   client_ca_file: ${env:SYSLOG_TLS_CLIENT_CA}
 
   # ---------------------------------------------------------------------------
   # SSH auth log: tail the file directly. `file_log`, not `filelog` — the
@@ -396,5 +412,5 @@ service:
         - pull:
             exporter:
               prometheus:
-                host: 0.0.0.0
+                host: 127.0.0.1   # collector self-metrics; keep off public interfaces
                 port: 8888

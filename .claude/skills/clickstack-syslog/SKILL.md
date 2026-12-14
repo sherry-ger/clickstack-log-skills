@@ -132,7 +132,14 @@ it's answered, because each path has its own set of all five.
      switching a parser directive for 5424 — mention this if the user picks 5424.
 
 4. **Log source path/address?**
-   - Wire-protocol: listen address (default `0.0.0.0:6514` TCP)
+   - Wire-protocol: **are the senders on this same host, or remote?**
+     - Same host → keep the default `127.0.0.1:6514`.
+     - Remote → bind to this host's **private** interface IP (e.g. `10.0.0.5:6514`),
+       never `0.0.0.0` and never a public IP. Recommend the TLS variant for Path C
+       (`otel-gateway.yaml`, commented `tls:` block, verified on 0.167.0); senders then
+       need TLS too (rsyslog `gtls` driver / syslog-ng `tls()`). Explain why: syslog TCP
+       has no authentication, so anyone who can reach the port can forge `sshd` lines
+       that fire or mask the brute-force alert. See the README's "Network exposure".
    - SSH Auth: `/var/log/auth.log` (Debian/Ubuntu) or `/var/log/secure` (RHEL/CentOS/
      Fedora) — ask which distro applies, do not assume Debian's path
 
@@ -381,18 +388,20 @@ four are Path B; the OTel Collector gateway is Path C and covers both variants i
   `syslog-rfc5424`
 - Env vars: `CLICKHOUSE_HOST`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`,
   `SYSLOG_LISTEN_PORT`, `SYSLOG_SERVICE_NAME`
+- For remote senders: edit the `Listen` line (default `127.0.0.1`) to a private interface IP
 
 **Wire-protocol + Fluentd:**
 - Output `ingestion/fluentd.conf`
 - Remind the user this is RFC 3164 only and for legacy environments; Vector is recommended
 - Env vars: `CLICKHOUSE_HOST`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`,
-  `SYSLOG_LISTEN_PORT`, `SYSLOG_SERVICE_NAME`
+  `SYSLOG_LISTEN_PORT`, `SYSLOG_BIND_ADDR` (default `127.0.0.1`), `SYSLOG_SERVICE_NAME`
 
 **OTel Collector gateway (Path C) — covers BOTH variants in one file:**
 - Output `ingestion/otel-gateway.yaml`
 - Env vars: `CLICKHOUSE_HOST`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`,
   `SYSLOG_LISTEN_ADDR`, `SYSLOG_PROTOCOL`, `SYSLOG_TIMEZONE`, `SYSLOG_SERVICE_NAME`,
-  `SSH_AUTH_LOG_PATH`, `SSH_SERVICE_NAME`
+  `SSH_AUTH_LOG_PATH`, `SSH_SERVICE_NAME`; TLS variant adds `SYSLOG_TLS_CERT`, `SYSLOG_TLS_KEY`,
+  and optionally `SYSLOG_TLS_CLIENT_CA` (uncomment the `tls:` block)
 - Two pipelines, one table: a `syslog` receiver (TCP listener) and a `file_log` receiver
   (auth.log tail), each with its own parsing, both into `logs.syslog_otel_logs`,
   distinguished by `ServiceName`. If the user only wants one variant, tell them to delete

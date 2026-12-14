@@ -157,6 +157,28 @@ hour" would have excluded fresh data entirely). See the bug-fix comment in
 
 ## Ingestion paths
 
+### Network exposure — read before exposing a listener
+
+Every wire-protocol config here binds to **`127.0.0.1:6514` by default**, so out of the
+box only same-host senders can reach it.
+
+- **Syslog over TCP has no authentication.** Anyone who can reach the port can write log
+  lines, including forged `sshd` entries that fire the brute-force alert, or bury a real
+  attack in noise.
+- **Port 6514 is the IANA syslog-over-TLS port, but these listeners are plaintext** unless
+  you configure TLS. Don't assume encryption because of the port number.
+- **Remote senders:** bind to a **private** interface IP (`SYSLOG_LISTEN_ADDR=10.0.0.5:6514`
+  for Vector and the OTel gateway, `SYSLOG_BIND_ADDR` for Fluentd, the `Listen` line for
+  Fluent Bit). Never use `0.0.0.0` on an internet-facing host. Restrict the port to known
+  sender IPs with a firewall or security group.
+- **TLS (Path C):** uncomment the `tls:` block under the `syslog` receiver in
+  `otel-gateway.yaml` and set `SYSLOG_TLS_CERT` / `SYSLOG_TLS_KEY`. Add
+  `SYSLOG_TLS_CLIENT_CA` for mutual TLS, so only senders holding a cert signed by that CA
+  can connect. Use `client_ca_file`, not `ca_file`: since otelcol-contrib 0.167 a server TLS
+  block with `ca_file` but no `client_ca_file` is rejected at startup. Verified 2026-12-14
+  on 0.167.0: TLS lines land, and plaintext connections to the TLS port are rejected.
+- The OTel collector's own metrics endpoint (`:8888`) also binds to `127.0.0.1`.
+
 ### Path B — Vector (recommended)
 
 **Wire-protocol:**
@@ -165,7 +187,7 @@ export CLICKHOUSE_HOST=abc123.us-east-1.aws.clickhouse.cloud
 export CLICKHOUSE_USER=clickstack_ingest   # insert-only user from clickstack-setup — never `default`
 export CLICKHOUSE_PASSWORD=<password>
 
-export SYSLOG_LISTEN_ADDR=0.0.0.0:6514
+export SYSLOG_LISTEN_ADDR=127.0.0.1:6514   # remote senders: a PRIVATE interface IP — see "Network exposure"
 export SYSLOG_MODE=tcp
 export SYSLOG_SERVICE_NAME=syslog
 
@@ -212,7 +234,7 @@ fluentd -c .claude/skills/clickstack-syslog/ingestion/fluentd.conf
 export CLICKHOUSE_HOST=abc123.us-east-1.aws.clickhouse.cloud
 export CLICKHOUSE_USER=clickstack_ingest   # insert-only user from clickstack-setup — never `default`
 export CLICKHOUSE_PASSWORD=<password>
-export SYSLOG_LISTEN_ADDR=0.0.0.0:6514
+export SYSLOG_LISTEN_ADDR=127.0.0.1:6514   # remote senders: a PRIVATE interface IP — see "Network exposure"
 export SYSLOG_TIMEZONE=Local            # see the timezone warning below
 export SSH_AUTH_LOG_PATH=/var/log/auth.log
 

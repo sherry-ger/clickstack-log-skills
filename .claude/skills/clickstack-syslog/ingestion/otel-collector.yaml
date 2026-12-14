@@ -29,7 +29,7 @@
 #   CLICKHOUSE_USER           ClickHouse Cloud username
 #   CLICKHOUSE_PASSWORD       ClickHouse Cloud password
 # Optional:
-#   SYSLOG_LISTEN_ADDR        default: 0.0.0.0:6514
+#   SYSLOG_LISTEN_ADDR        default: 127.0.0.1:6514
 #   SYSLOG_PROTOCOL           default: rfc3164 (rfc3164 | rfc5424)
 #
 # UNTESTED — authored, not yet run against a live syslog sender or ClickStack.
@@ -52,7 +52,7 @@ receivers:
   syslog:
     protocol: ${env:SYSLOG_PROTOCOL:-rfc3164}
     tcp:
-      listen_address: ${env:SYSLOG_LISTEN_ADDR:-0.0.0.0:6514}
+      listen_address: ${env:SYSLOG_LISTEN_ADDR:-127.0.0.1:6514}
 
 # =============================================================================
 # PROCESSORS
@@ -159,4 +159,4 @@ service:
     logs:
       level: warn
     metrics:
-      address: 0.0.0.0:8888
+      address: 127.0.0.1:8888   # collector self-metrics; keep off public interfaces
