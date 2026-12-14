@@ -52,6 +52,7 @@ SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS logs.nginx_otel_requests_per_min_mv
 TO logs.nginx_otel_requests_per_min
+DEFINER = clickstack_mv_definer SQL SECURITY DEFINER
 AS
 SELECT
     toStartOfMinute(Timestamp)                                        AS Timestamp,
@@ -95,6 +96,7 @@ SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS logs.nginx_otel_errors_per_min_mv
 TO logs.nginx_otel_errors_per_min
+DEFINER = clickstack_mv_definer SQL SECURITY DEFINER
 AS
 SELECT
     toStartOfMinute(Timestamp)                                        AS Timestamp,
@@ -133,6 +135,7 @@ SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS logs.nginx_otel_top_urls_per_min_mv
 TO logs.nginx_otel_top_urls_per_min
+DEFINER = clickstack_mv_definer SQL SECURITY DEFINER
 AS
 SELECT
     toStartOfMinute(Timestamp)                                                   AS Timestamp,

@@ -103,7 +103,7 @@ all fields to schema columns, derives severity from status code.
 
 ```bash
 export CLICKHOUSE_HOST=abc123.us-east-1.aws.clickhouse.cloud
-export CLICKHOUSE_USER=default
+export CLICKHOUSE_USER=clickstack_ingest   # insert-only user from clickstack-setup — never `default`
 export CLICKHOUSE_PASSWORD=<password>
 
 # Debian/Ubuntu default; use /var/log/httpd/access_log on RHEL/CentOS/Fedora
@@ -136,7 +136,7 @@ fluentd -c .claude/skills/clickstack-apache/ingestion/fluentd.conf
 
 ```bash
 export CLICKSTACK_OTLP_ENDPOINT=https://abc123.us-east-1.aws.clickhouse.cloud:4318
-export CLICKHOUSE_USER=default
+export CLICKHOUSE_USER=clickstack_ingest   # insert-only user from clickstack-setup — never `default`
 export CLICKHOUSE_PASSWORD=<password>
 export APACHE_LOG_PATH=/var/log/apache2/access.log
 

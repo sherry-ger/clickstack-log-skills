@@ -227,6 +227,7 @@ TTL toDateTime(Timestamp) + INTERVAL 30 DAY
 SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
 
 CREATE MATERIALIZED VIEW logs.<name>_mv TO logs.<name>
+DEFINER = clickstack_mv_definer SQL SECURITY DEFINER
 AS SELECT
     toStartOfMinute(Timestamp) AS Timestamp,
     <dimension>,
@@ -237,6 +238,11 @@ GROUP BY Timestamp, <dimensions...>;
 ```
 
 Rules:
+- **Every MV runs as `clickstack_mv_definer`** (`DEFINER = clickstack_mv_definer SQL SECURITY
+  DEFINER`, placed between `TO ...` and `AS`). Without it, the view runs with the inserting
+  user's rights, so the insert-only `clickstack_ingest` agent user fails with code 497 after the
+  base rows were written, and the rollups go out of sync. Both users are created by
+  `clickstack-setup` Step 4b.
 - Plain row count → column named exactly `count`, type `SimpleAggregateFunction(sum, UInt64)`,
   populated with `count()` (or `countIf(...)` when the MV pre-filters a subset, e.g. an
   errors-only rollup — the column is still just `count` since it's the only count in that row).

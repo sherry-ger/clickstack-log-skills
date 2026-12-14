@@ -38,6 +38,7 @@ SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS logs.apache_access_kv_rollup_15m_mv
 TO logs.apache_access_kv_rollup_15m
+DEFINER = clickstack_mv_definer SQL SECURITY DEFINER
 AS
 SELECT
     toStartOfFifteenMinutes(Timestamp) AS Timestamp,
@@ -63,6 +64,7 @@ SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS logs.apache_access_key_rollup_15m_mv
 TO logs.apache_access_key_rollup_15m
+DEFINER = clickstack_mv_definer SQL SECURITY DEFINER
 AS
 SELECT
     toStartOfFifteenMinutes(Timestamp) AS Timestamp,
@@ -95,6 +97,7 @@ SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS logs.apache_requests_per_min_mv
 TO logs.apache_requests_per_min
+DEFINER = clickstack_mv_definer SQL SECURITY DEFINER
 AS
 SELECT
     toStartOfMinute(Timestamp) AS Timestamp,
@@ -127,6 +130,7 @@ SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS logs.apache_errors_per_min_mv
 TO logs.apache_errors_per_min
+DEFINER = clickstack_mv_definer SQL SECURITY DEFINER
 AS
 SELECT
     toStartOfMinute(Timestamp) AS Timestamp,
@@ -164,6 +168,7 @@ SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS logs.apache_latency_per_min_mv
 TO logs.apache_latency_per_min
+DEFINER = clickstack_mv_definer SQL SECURITY DEFINER
 AS
 SELECT
     toStartOfMinute(Timestamp)                          AS Timestamp,
@@ -218,6 +223,7 @@ SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS logs.apache_top_urls_per_hour_mv
 TO logs.apache_top_urls_per_hour
+DEFINER = clickstack_mv_definer SQL SECURITY DEFINER
 AS
 SELECT
     toStartOfMinute(Timestamp)      AS Timestamp,

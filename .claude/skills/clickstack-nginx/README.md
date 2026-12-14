@@ -188,7 +188,7 @@ ClickHouse. A `clickstack_nginx_parse_errors_total` Prometheus counter is emitte
 ```bash
 # Required
 export CLICKHOUSE_HOST=abc123.us-east-1.aws.clickhouse.cloud
-export CLICKHOUSE_USER=default
+export CLICKHOUSE_USER=clickstack_ingest   # insert-only user from clickstack-setup — never `default`
 export CLICKHOUSE_PASSWORD=<password>
 
 # Optional
@@ -224,7 +224,7 @@ Fluentd is recommended only for environments that already run it. Use Vector for
 
 ```bash
 export CLICKHOUSE_HOST=abc123.us-east-1.aws.clickhouse.cloud
-export CLICKHOUSE_USER=default
+export CLICKHOUSE_USER=clickstack_ingest   # insert-only user from clickstack-setup — never `default`
 export CLICKHOUSE_PASSWORD=<password>
 export NGINX_LOG_PATH=/var/log/nginx/access.log
 export NGINX_SERVICE_HOST=shop.example.com     # written to LogAttributes['http.host']

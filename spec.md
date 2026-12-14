@@ -76,7 +76,7 @@ Build a library of **real Claude Code skills** (each a directory under `.claude/
 ```
 CLICKHOUSE_HOST=<your-service>.clickhouse.cloud
 CLICKHOUSE_PORT=8443
-CLICKHOUSE_USER=default
+CLICKHOUSE_USER=<admin user, e.g. default>   # MCP needs DDL; log agents use clickstack_ingest instead
 CLICKHOUSE_PASSWORD=<password>
 CLICKHOUSE_SECURE=true
 CLICKHOUSE_VERIFY=true

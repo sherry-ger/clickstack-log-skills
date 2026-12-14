@@ -23,7 +23,7 @@
 #
 # Required environment variables:
 #   CLICKHOUSE_HOST      e.g. abc123.us-east-1.aws.clickhouse.cloud
-#   CLICKHOUSE_USER      e.g. default
+#   CLICKHOUSE_USER      clickstack_ingest (insert-only; created by clickstack-setup)
 #   CLICKHOUSE_PASSWORD  your ClickHouse Cloud password
 #
 # Optional environment variables:
@@ -62,7 +62,12 @@ transforms:
   parse:
     type: remap
     inputs: ["json_logs"]
-    drop_on_abort: false
+    # Aborted events (abort in VRL) go to parse.dropped, not to ClickHouse:
+    # drop_on_abort removes them from the main output and reroute_dropped
+    # sends them to the .dropped port. drop_on_abort: false alone would pass
+    # the unparsed event straight through to the sink.
+    drop_on_abort: true
+    reroute_dropped: true
     source: |
       # 1. Preserve the original line BEFORE any modification.
       .Body = string!(.message)

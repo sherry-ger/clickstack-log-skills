@@ -162,7 +162,7 @@ hour" would have excluded fresh data entirely). See the bug-fix comment in
 **Wire-protocol:**
 ```bash
 export CLICKHOUSE_HOST=abc123.us-east-1.aws.clickhouse.cloud
-export CLICKHOUSE_USER=default
+export CLICKHOUSE_USER=clickstack_ingest   # insert-only user from clickstack-setup — never `default`
 export CLICKHOUSE_PASSWORD=<password>
 
 export SYSLOG_LISTEN_ADDR=0.0.0.0:6514
@@ -179,7 +179,7 @@ Point senders at this host:port — rsyslog example (`/etc/rsyslog.d/50-clicksta
 **SSH Auth (separate config, different source type):**
 ```bash
 export CLICKHOUSE_HOST=abc123.us-east-1.aws.clickhouse.cloud
-export CLICKHOUSE_USER=default
+export CLICKHOUSE_USER=clickstack_ingest   # insert-only user from clickstack-setup — never `default`
 export CLICKHOUSE_PASSWORD=<password>
 
 export SSH_AUTH_LOG_PATH=/var/log/auth.log   # /var/log/secure on RHEL/CentOS
@@ -210,7 +210,7 @@ fluentd -c .claude/skills/clickstack-syslog/ingestion/fluentd.conf
 
 ```bash
 export CLICKHOUSE_HOST=abc123.us-east-1.aws.clickhouse.cloud
-export CLICKHOUSE_USER=default
+export CLICKHOUSE_USER=clickstack_ingest   # insert-only user from clickstack-setup — never `default`
 export CLICKHOUSE_PASSWORD=<password>
 export SYSLOG_LISTEN_ADDR=0.0.0.0:6514
 export SYSLOG_TIMEZONE=Local            # see the timezone warning below

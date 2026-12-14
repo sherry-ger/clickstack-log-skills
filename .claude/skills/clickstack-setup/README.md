@@ -45,7 +45,7 @@ uvx --version     # confirm
 claude mcp add mcp-clickhouse \
   -e CLICKHOUSE_HOST=<your-service>.clickhouse.cloud \
   -e CLICKHOUSE_PORT=8443 \
-  -e CLICKHOUSE_USER=default \
+  -e CLICKHOUSE_USER=<admin user, e.g. default> \
   -e CLICKHOUSE_PASSWORD=<password> \
   -e CLICKHOUSE_SECURE=true \
   -e CLICKHOUSE_VERIFY=true \

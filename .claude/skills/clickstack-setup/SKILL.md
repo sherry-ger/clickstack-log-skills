@@ -163,6 +163,51 @@ If `logs` already exists, note it to the user and continue.
 
 ---
 
+## Step 4b — Create the ingest user and the view definer
+
+Log agents must **never** run as `default`. A log host is the easiest machine in
+the estate to compromise, and its credentials would then hold full admin rights.
+This step creates two users:
+
+| User | Rights | Used by |
+|---|---|---|
+| `clickstack_ingest` (role of the same name) | `INSERT ON logs.*` only | Vector / Fluent Bit / Fluentd / OTel Collector |
+| `clickstack_mv_definer` | `SELECT, INSERT ON logs.*`, `HOST NONE` (cannot log in) | Every rollup materialized view, via `DEFINER = clickstack_mv_definer SQL SECURITY DEFINER` |
+
+Why the definer exists: without `SQL SECURITY DEFINER`, a view runs with the
+*inserting* user's rights. An insert-only agent would then fail with code 497
+(`ACCESS_DENIED`, "necessary to have the grant SELECT ... while pushing to
+view") after the base rows were already written, leaving the rollups and the
+base table out of sync. Verified live 2026-12-14.
+
+**Never generate or type the password in this conversation.** Run the helper
+script, which generates the password, applies the SQL, and writes the ingest
+credentials straight into `.env` (mode 600) without printing them:
+
+```bash
+CLICKHOUSE_HOST=<host> CLICKHOUSE_ADMIN_USER=default CLICKHOUSE_ADMIN_PASSWORD=<admin password> \
+  python3 common/scripts/create_ingest_user.py --env-file .env
+```
+
+Ask the user to run it themselves with `! <command>`, so the admin password goes
+from their shell to the script and never through you. Re-running the script
+rotates the ingest password. The definer is created with `IF NOT EXISTS` and is
+never replaced, because dropping it breaks every view.
+
+Verify (through `mcp-clickhouse`):
+```sql
+-- Effective rights: expect INSERT (plus ClickHouse's implicit SHOW on logs.*),
+-- and no SELECT, CREATE, ALTER or DROP on logs.*
+SHOW GRANTS FOR clickstack_ingest WITH IMPLICIT FINAL;
+SHOW GRANTS FOR clickstack_mv_definer;  -- expect: GRANT SELECT, INSERT ON logs.* TO clickstack_mv_definer
+```
+
+`mcp-clickhouse` itself keeps an admin user, because it runs DDL. That
+credential lives only in Claude Code's MCP config and must never be given to a
+log agent.
+
+---
+
 ## Step 5 — Probe HyperDX tool schemas (optional but recommended)
 
 If ClickStack MCP is connected and `setup/mcp_tool_schemas.md` does not already
@@ -197,6 +242,8 @@ Report to the user:
    User: <user>
    Write access: confirmed
    Database 'logs': created
+   Ingest user: clickstack_ingest (INSERT on logs.* only), credentials in .env
+   View definer: clickstack_mv_definer (no login)
 
 ✅ / ⚠️  ClickStack MCP connected / not connected
    Data sources: <list or "none">

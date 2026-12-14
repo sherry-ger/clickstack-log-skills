@@ -41,6 +41,7 @@ SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS logs.syslog_kv_rollup_15m_mv
 TO logs.syslog_kv_rollup_15m
+DEFINER = clickstack_mv_definer SQL SECURITY DEFINER
 AS
 SELECT
     toStartOfFifteenMinutes(Timestamp) AS Timestamp,
@@ -66,6 +67,7 @@ SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS logs.syslog_key_rollup_15m_mv
 TO logs.syslog_key_rollup_15m
+DEFINER = clickstack_mv_definer SQL SECURITY DEFINER
 AS
 SELECT
     toStartOfFifteenMinutes(Timestamp) AS Timestamp,
@@ -97,6 +99,7 @@ SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS logs.syslog_events_per_min_mv
 TO logs.syslog_events_per_min
+DEFINER = clickstack_mv_definer SQL SECURITY DEFINER
 AS
 SELECT
     toStartOfMinute(Timestamp) AS Timestamp,
@@ -141,6 +144,7 @@ SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS logs.syslog_by_host_per_min_mv
 TO logs.syslog_by_host_per_min
+DEFINER = clickstack_mv_definer SQL SECURITY DEFINER
 AS
 SELECT
     toStartOfMinute(Timestamp) AS Timestamp,
@@ -177,6 +181,7 @@ SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS logs.syslog_errors_per_min_mv
 TO logs.syslog_errors_per_min
+DEFINER = clickstack_mv_definer SQL SECURITY DEFINER
 AS
 SELECT
     toStartOfMinute(Timestamp) AS Timestamp,
@@ -232,6 +237,7 @@ SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS logs.syslog_top_senders_per_hour_mv
 TO logs.syslog_top_senders_per_hour
+DEFINER = clickstack_mv_definer SQL SECURITY DEFINER
 AS
 SELECT
     toStartOfMinute(Timestamp) AS Timestamp,

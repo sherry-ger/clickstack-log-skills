@@ -50,6 +50,7 @@ SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
 {% for map_col in attribute_map_cols %}
 CREATE MATERIALIZED VIEW IF NOT EXISTS {{ database }}.{{ source_table }}_kv_rollup_15m_mv_{{ loop.index }}
 TO {{ database }}.{{ source_table }}_kv_rollup_15m
+DEFINER = clickstack_mv_definer SQL SECURITY DEFINER
 AS
 SELECT
     toStartOfFifteenMinutes({{ timestamp_column }}) AS Timestamp,
@@ -82,6 +83,7 @@ SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
 {% for map_col in attribute_map_cols %}
 CREATE MATERIALIZED VIEW IF NOT EXISTS {{ database }}.{{ source_table }}_key_rollup_15m_mv_{{ loop.index }}
 TO {{ database }}.{{ source_table }}_key_rollup_15m
+DEFINER = clickstack_mv_definer SQL SECURITY DEFINER
 AS
 SELECT
     toStartOfFifteenMinutes({{ timestamp_column }}) AS Timestamp,

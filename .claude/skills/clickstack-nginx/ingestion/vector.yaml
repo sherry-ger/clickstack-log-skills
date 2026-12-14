@@ -14,7 +14,7 @@
 #
 # Required environment variables:
 #   CLICKHOUSE_HOST      e.g. abc123.us-east-1.aws.clickhouse.cloud
-#   CLICKHOUSE_USER      e.g. default
+#   CLICKHOUSE_USER      clickstack_ingest (insert-only; created by clickstack-setup)
 #   CLICKHOUSE_PASSWORD  your ClickHouse Cloud password
 #
 # Optional environment variables:
@@ -23,10 +23,10 @@
 #   NGINX_SERVICE_HOST   default: ""     (http_host when Host header not in log)
 #
 # Log format handled: nginx combined (default)
-#   $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent
-#   "$http_referer" "$http_user_agent"
+#   $$remote_addr - $$remote_user [$$time_local] "$$request" $$status $$body_bytes_sent
+#   "$$http_referer" "$$http_user_agent"
 #
-# For extended format with $request_time and $upstream_response_time, see the
+# For extended format with $$request_time and $$upstream_response_time, see the
 # comments in the transform below.
 #
 # For nginx JSON log format, see the commented variant at the bottom of this file.
@@ -61,10 +61,12 @@ transforms:
   parse:
     type: remap
     inputs: ["nginx_logs"]
-    # drop_on_abort: false routes failed events to parse.dropped instead of
-    # silently discarding them. The dead_letter_format transform below catches
-    # parse.dropped and writes to logs.nginx_access_dead_letter in ClickHouse.
-    drop_on_abort: false
+    # Aborted events (abort in VRL) go to parse.dropped, not to ClickHouse:
+    # drop_on_abort removes them from the main output and reroute_dropped
+    # sends them to the .dropped port. drop_on_abort: false alone would pass
+    # the unparsed event straight through to the sink.
+    drop_on_abort: true
+    reroute_dropped: true
     source: |
       # 1. Preserve the original log line BEFORE any modification.
       #    Body is required by every ClickStack skill — it is full-text indexed
@@ -85,23 +87,24 @@ transforms:
       # 3. Map VRL field names → schema column names.
       #    parse_nginx_log returns: host, user, method, path, protocol,
       #    status (int), size (int), referer, agent, timestamp.
-      .remote_addr      = del(.host)         # dotted-decimal string; ClickHouse coerces to IPv4
-      .remote_user      = del(.user) ?? ""
-      .request_method   = del(.method) ?? ""
-      .request_uri      = del(.path) ?? ""
-      .http_version     = del(.protocol) ?? ""
-      .body_bytes_sent  = del(.size) ?? 0
-      .http_referer     = del(.referer) ?? ""
-      .http_user_agent  = del(.agent) ?? ""
+      .remote_addr      = del(.client)       # parse_nginx_log puts $$remote_addr in .client; ClickHouse coerces to IPv4
+      del(.host)                           # the file source's own hostname — not the client
+      .remote_user      = string(del(.user)) ?? ""
+      .request_method   = string(del(.method)) ?? ""
+      .request_uri      = string(del(.path)) ?? ""
+      .http_version     = string(del(.protocol)) ?? ""
+      .body_bytes_sent  = int(del(.size)) ?? 0
+      .http_referer     = string(del(.referer)) ?? ""
+      .http_user_agent  = string(del(.agent)) ?? ""
       .Timestamp        = del(.timestamp)    # Vector timestamp type; serialized as ISO 8601
 
       # 4. Fields not present in combined format — default to 0.
       #
-      #    EXTENDED FORMAT: if your nginx log_format includes $request_time, change to:
+      #    EXTENDED FORMAT: if your nginx log_format includes $$request_time, change to:
       #      .request_time = to_float(.request_time) ?? 0.0
-      #    and add `request_time $request_time` to your nginx log_format directive.
+      #    and add `request_time $$request_time` to your nginx log_format directive.
       #
-      #    Similarly for upstream_response_time ($upstream_response_time):
+      #    Similarly for upstream_response_time ($$upstream_response_time):
       #      .upstream_response_time = to_float(.upstream_response_time) ?? 0.0
       .request_time           = 0.0
       .upstream_response_time = 0.0
@@ -109,7 +112,7 @@ transforms:
       # 5. http_host: the virtual host serving the request.
       #    Combined format doesn't include the Host header. Options:
       #      a) Set a static value via NGINX_SERVICE_HOST env var (single-vhost deployments).
-      #      b) Add $host to your log_format and parse it here.
+      #      b) Add $$host to your log_format and parse it here.
       #      c) Leave empty — HyperDX will group all traffic under a blank host.
       .http_host = "${NGINX_SERVICE_HOST:-}"
 
@@ -118,6 +121,7 @@ transforms:
 
       # 7. Severity derived from HTTP status code.
       #    Aligns with OTel severity numbers (see common/COMMON.md §4).
+      .status = int(.status) ?? 0
       .SeverityText   = if .status >= 500 { "ERROR" }
         else if .status >= 400 { "WARN" }
         else { "INFO" }
@@ -126,7 +130,7 @@ transforms:
         else { 9 }
 
       # 8. Trace context — empty defaults.
-      #    Populate if nginx emits $opentelemetry_trace_id / $opentelemetry_span_id
+      #    Populate if nginx emits $$opentelemetry_trace_id / $$opentelemetry_span_id
       #    via the nginx OpenTelemetry module.
       .TraceId    = ""
       .SpanId     = ""
@@ -166,7 +170,7 @@ transforms:
 # geoip_enrich:
 #   type: geoip
 #   inputs: ["parse"]
-#   database: "${GEOIP_DB_PATH}"   # path to GeoLite2-City.mmdb or GeoIP2-City.mmdb
+#   database: "$${GEOIP_DB_PATH}"   # path to GeoLite2-City.mmdb; $$ escapes interpolation while commented — use a single $ when enabled
 #   source: "remote_addr"          # field containing the IPv4 address string
 #   target: "geoip"                # output fields land under .geoip.*
 #
@@ -287,19 +291,19 @@ sinks:
 # Set this log_format in nginx.conf:
 #
 #   log_format json_access escape=json '{'
-#     '"time":"$time_iso8601",'
-#     '"remote_addr":"$remote_addr",'
-#     '"remote_user":"$remote_user",'
-#     '"method":"$request_method",'        # <-- separate field, no splitting needed
-#     '"uri":"$uri",'
-#     '"version":"$server_protocol",'
-#     '"status":$status,'
-#     '"bytes":$body_bytes_sent,'
-#     '"referer":"$http_referer",'
-#     '"user_agent":"$http_user_agent",'
-#     '"request_time":$request_time,'
-#     '"upstream_time":"$upstream_response_time",'
-#     '"host":"$host"'
+#     '"time":"$$time_iso8601",'
+#     '"remote_addr":"$$remote_addr",'
+#     '"remote_user":"$$remote_user",'
+#     '"method":"$$request_method",'        # <-- separate field, no splitting needed
+#     '"uri":"$$uri",'
+#     '"version":"$$server_protocol",'
+#     '"status":$$status,'
+#     '"bytes":$$body_bytes_sent,'
+#     '"referer":"$$http_referer",'
+#     '"user_agent":"$$http_user_agent",'
+#     '"request_time":$$request_time,'
+#     '"upstream_time":"$$upstream_response_time",'
+#     '"host":"$$host"'
 #   '}';
 #
 # transforms:

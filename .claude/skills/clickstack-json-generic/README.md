@@ -136,7 +136,7 @@ how those get filled in from a real sample line.
 
 ```bash
 export CLICKHOUSE_HOST=abc123.us-east-1.aws.clickhouse.cloud
-export CLICKHOUSE_USER=default
+export CLICKHOUSE_USER=clickstack_ingest   # insert-only user from clickstack-setup — never `default`
 export CLICKHOUSE_PASSWORD=<password>
 export JSON_LOG_PATH=/var/log/app/app.log
 export JSON_SERVICE_NAME=myapp
@@ -164,7 +164,7 @@ neither tool has VRL's native object-assignment ergonomics.
 
 ```bash
 export CLICKSTACK_OTLP_ENDPOINT=https://abc123.us-east-1.aws.clickhouse.cloud:4318
-export CLICKHOUSE_USER=default
+export CLICKHOUSE_USER=clickstack_ingest   # insert-only user from clickstack-setup — never `default`
 export CLICKHOUSE_PASSWORD=<password>
 export JSON_LOG_PATH=/var/log/app/app.log
 export JSON_SERVICE_NAME=myapp
