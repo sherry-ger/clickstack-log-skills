@@ -1,169 +1,63 @@
 -- =============================================================================
--- custom_table.sql — logs.json_generic (Path B: direct-to-ClickHouse)
--- =============================================================================
--- Generic table for arbitrary NDJSON application logs whose schema is unknown
--- at design time. Unlike nginx/apache/syslog (fixed, hand-typed columns per
--- known field), this table has exactly ONE domain-specific column
--- (LogAttributes) that absorbs the entire parsed JSON object using
--- ClickHouse's native JSON type (GA since 25.3) instead of per-field typed
--- columns. See common/COMMON.md §12 for the JSON-vs-Map policy this follows.
+-- custom_table.sql: typed columns for logs.<table> on the canonical ClickStack
+-- otel_logs schema (default <table> = json_generic)
 --
--- Research basis (2026-07-09, see prompt_plan.md D3 for sources): most
--- application-level JSON logging (Pino, Winston, Bunyan, Go slog/zap/zerolog)
--- is flat-to-shallow-nested NDJSON, one object per line. Elastic Common Schema
--- (ECS) — common in enterprise pipelines — nests 1-3 levels for namespacing
--- (host.name, error.{type,message}). Container platforms (Docker/K8s) wrap
--- the app's log line in an envelope ({log, stream, time}) and, if the app
--- itself emits JSON, that inner value is a JSON STRING requiring a second
--- parse pass — a real gotcha, handled at the ingestion-config level (see
--- ingestion/vector.yaml), not the schema. Deep/array-heavy payloads (stats
--- snapshots, not per-event logs) are treated as a stress-test edge case, not
--- the design target — see test/sample_stress_nginxplus.log.
+-- Run in this order:
+--   1. common/schema/otel_logs_base.sql with __TABLE__ -> <table>
+--   2. this file, with the wizard's hints filled in (SKILL.md Step 3). With no
+--      hints there is nothing to run here.
+--   3. schema/rollup_mvs.sql (json_generic -> <table>)
+--   4. schema/ip_hourly.sql, only if a client_ip column was added
 --
--- CORRELATION CONSISTENCY (explicit project decision, 2026-07-09): every
--- "core" column below — Timestamp, TraceId, SpanId, TraceFlags, SeverityText,
--- SeverityNumber, ServiceName, Body — matches nginx/apache/syslog's tables
--- EXACTLY (same names, types, defaults, codecs), so cross-log-type
--- correlation (join on TraceId, filter by ServiceName, time-align on
--- Timestamp, full-text via Body) works the same way regardless of which
--- skill's table you're querying. LogAttributes also keeps its name from the
--- Map-based skills — same role (attribute overflow), only the TYPE changes to
--- fit unknown-schema data. Do not rename it to "Attributes" or similar even
--- though the type differs; the name is what stays consistent for anyone
--- scanning schemas across skills.
+-- Model (same as clickstack-nginx): every agent writes the parsed JSON object
+-- into LogAttributes Map(LowCardinality(String), String), FLATTENED to dot keys
+-- with string values ({"user":{"id":7}} -> 'user.id' = '7'; arrays as JSON
+-- text). Nothing here is sent by the agents: each column below is
+-- MATERIALIZED from a LogAttributes key, so all agents get it for free and an
+-- agent can't send a wrong value (ClickHouse recomputes it).
 --
--- Field mapping is decided PER DEPLOYMENT by whoever runs this skill (see
--- SKILL.md's detection wizard) — Timestamp/SeverityText/ServiceName/TraceId/
--- SpanId are extracted from whatever the user's actual JSON field names are
--- (e.g. "time"/"timestamp"/"@timestamp", "level"/"severity", "service"/"app").
--- The full parsed object is ALSO stored in LogAttributes (including the
--- fields already extracted) — accepting minor duplication rather than
--- complicating ingestion with per-field deletion. Reference example in this
--- file's comments uses sample_logs/nginx_json_logs.txt's shape
--- (time/remote_ip/remote_user/request/response/bytes/referrer/agent).
+-- Why typed columns at all: a Map value is a String. HyperDX compiles
+-- LogAttributes.status:>=500 to a STRING comparison ('>= '500''), and SQL needs
+-- toFloat64OrZero() for every aggregation. Hint only the fields you join on,
+-- look up exactly, or filter/aggregate numerically; everything else stays
+-- searchable in LogAttributes.
 --
--- To change retention: modify the INTERVAL value in the TTL line. Default: 30 days.
+-- The JSON-type alternative (LogAttributes as a native JSON column) is
+-- schema/json_type_variant.sql; read its header before choosing it.
 -- =============================================================================
 
-CREATE DATABASE IF NOT EXISTS logs;
-
-CREATE TABLE IF NOT EXISTS logs.json_generic
-(
-    -- -------------------------------------------------------------------------
-    -- Core ClickStack columns (aligned with otel_logs schema AND identical
-    -- across every clickstack-* skill's table — see file header)
-    -- -------------------------------------------------------------------------
-    Timestamp               DateTime64(9)                   CODEC(Delta(8), ZSTD(1)),
-    TraceId                 String          DEFAULT ''      CODEC(ZSTD(1)),
-    SpanId                  String          DEFAULT ''      CODEC(ZSTD(1)),
-    TraceFlags              UInt8           DEFAULT 0,
-    -- Defaults to INFO/9 (not empty) when no severity-like field is detected —
-    -- matches this project's "always populated" severity convention rather
-    -- than leaving it blank for undetected cases.
-    SeverityText            LowCardinality(String) DEFAULT 'INFO' CODEC(ZSTD(1)),
-    SeverityNumber          UInt8           DEFAULT 9,
-    ServiceName             LowCardinality(String) DEFAULT '' CODEC(ZSTD(1)),
-    Body                    String                          CODEC(ZSTD(1)),
-
-    -- -------------------------------------------------------------------------
-    -- Generic attribute overflow — the entire parsed JSON object.
-    -- JSON type (not Map) because the field set is unknown at design time;
-    -- ClickHouse auto-splits each observed path into its own typed "dynamic"
-    -- sub-column, each with its own physical files in every data part.
-    --
-    -- max_dynamic_paths=128, NOT the bare-JSON-type default of 1024. Per an
-    -- internal ClickHouse Cloud JSON-type reference (2026-07-09): 1024 is
-    -- explicitly "the current default (problematic) — avoid in Cloud." Wide
-    -- parts with many dynamic paths create many small files per path; at Cloud
-    -- scale (S3-backed storage, ZooKeeper/Keeper metadata tracking) this can
-    -- cause large read-buffer memory overhead during merges and Keeper
-    -- znode/latency pressure. 128 is that reference's recommended default for
-    -- exactly this skill's scenario ("unknown/variable JSON structure — start
-    -- with 128, monitor and adjust"). Paths beyond the cap are NOT dropped or
-    -- an error — they fall back to a shared-data structure (queryable, just
-    -- without a dedicated sub-column's fast path). See
-    -- schema/monitor_dynamic_paths.sql to check actual path/file counts per
-    -- part and common/COMMON.md §12 for the full policy and how to adjust
-    -- this on an already-deployed table.
-    --
-    -- Query sub-fields with dot notation: LogAttributes.remote_ip,
-    -- LogAttributes.upstreams.trac-backend.peers (arrays of objects also work,
-    -- returned as Array(JSON) — see test/validate.sql for examples).
-    -- -------------------------------------------------------------------------
-    --
-    -- CUSTOMIZE (SKILL.md Step 3): type hints for detected ID fields go inside
-    -- the parentheses, e.g.
-    --   JSON(max_dynamic_paths = 128, request_id String, tenant_id LowCardinality(String),
-    --        user_id String, client_ip String, trace_id String)
-    -- A hinted path is a real typed sub-column outside the 128 dynamic-path budget,
-    -- so joins and IOC lookups on it don't depend on dynamic-path placement.
-    -- -------------------------------------------------------------------------
-    LogAttributes           JSON(max_dynamic_paths = 128)   CODEC(ZSTD(1)),
-
-    -- -------------------------------------------------------------------------
-    -- Indexes
-    -- -------------------------------------------------------------------------
-    -- No GRANULARITY on text() indexes: see clickstack-nginx/schema/custom_table.sql
-    -- for the full rationale (confirmed live, 2026-07-09).
-    INDEX idx_lower_body        lower(Body)       TYPE text(tokenizer = 'splitByNonAlpha'),
-    -- Trace correlation lookup, matches otel_logs' idx_trace_id (no-op cost when TraceId is empty).
-    INDEX idx_trace_id          TraceId           TYPE text(tokenizer = 'array'),
-    -- Partial JSON-type equivalent of the Map-based idx_log_attr_key/
-    -- idx_log_attr_items pair used by nginx/apache/syslog. JSONAllPaths skips
-    -- granules that don't contain a queried path.
-    --
-    -- LIVE FINDING (2026-07-09, ClickHouse Cloud 26.2.1): the docs describe a
-    -- companion JSONAllValues() function/index for full-text search across
-    -- every attribute value regardless of path — this does NOT exist yet on
-    -- this version (confirmed via `SELECT name FROM system.functions WHERE
-    -- name ILIKE '%JSONAll%'` — only JSONAllPaths/JSONAllPathsWithTypes are
-    -- registered). CREATE TABLE fails with UNKNOWN_FUNCTION if you include it.
-    -- Until it ships, full-text search over arbitrary attribute VALUES has no
-    -- dedicated index — idx_lower_body still covers "does this raw line
-    -- contain X anywhere" (the common case), and once you know a specific
-    -- hot path (via the paths-seen rollup), add a targeted index on that
-    -- exact sub-column, e.g.
-    -- INDEX idx_attr_response LogAttributes.response TYPE bloom_filter
-    -- GRANULARITY 1 — same "extend once you know your schema" pattern as
-    -- this skill's dashboard/rollups. Re-check periodically; this is a
-    -- version gap, not a permanent limitation.
-    -- Explicit 1% false-positive rate — do not rely on bloom_filter's unstated
-    -- default, which is documented inconsistently as 0.025 or 0.01 across
-    -- ClickHouse versions. See clickstack-nginx's file for the rationale.
-    INDEX idx_attrs_paths       JSONAllPaths(LogAttributes)  TYPE bloom_filter(0.01) GRANULARITY 1
-)
-ENGINE = MergeTree
-PARTITION BY toDate(Timestamp)
--- ORDER BY matches nginx/apache/syslog's pattern minus the domain-specific
--- third key (status/severity_code/etc.) — there isn't one here since the
--- schema is generic.
+-- -----------------------------------------------------------------------------
+-- HINT PATTERNS. Column name = the key in snake_case with dots -> underscores
+-- (user.id -> user_id); never reuse a base column name (Timestamp, Body,
+-- ServiceName, ...). Missing keys read as '' / 0 / '::'.
 --
--- Trailing component correction (2026-07-09): negate(toUnixTimestamp64Nano(Timestamp)),
--- not plain Timestamp — see clickstack-nginx's file for the full rationale.
-ORDER BY (toStartOfFiveMinutes(Timestamp), ServiceName, negate(toUnixTimestamp64Nano(Timestamp)))
-TTL toDateTime(Timestamp) + INTERVAL 30 DAY
--- merge_max_dynamic_subcolumns_in_wide_part/..._compact_part (ClickHouse
--- 25.8+): a gradual, no-rewrite safety net that re-caps dynamic-path count
--- toward 128 during normal background merges, on top of the column-level
--- max_dynamic_paths=128 cap above. If your ClickHouse version is older than
--- 25.8, CREATE TABLE will fail on these two settings specifically — remove
--- them and rely on the column-level cap alone (still correct, just without
--- the extra merge-time consolidation).
-SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1, enable_block_number_column = 1, enable_block_offset_column = 1,
-    merge_max_dynamic_subcolumns_in_wide_part = 128, merge_max_dynamic_subcolumns_in_compact_part = 128;
+--   ID / exact-lookup key (request_id, user_id, session_id, job_id, username):
+--     ADD COLUMN IF NOT EXISTS request_id String MATERIALIZED LogAttributes['request_id'] CODEC(ZSTD(3))
+--   Tenant / org (< ~10K values, COMMON.md §8):
+--     ADD COLUMN IF NOT EXISTS tenant_id LowCardinality(String) MATERIALIZED LogAttributes['tenant_id'] CODEC(ZSTD(3))
+--   Client IP (IPv4 and IPv6; bad value -> '::'), then run schema/ip_hourly.sql:
+--     ADD COLUMN IF NOT EXISTS client_ip IPv6 MATERIALIZED toIPv6OrDefault(LogAttributes['client_ip']) CODEC(ZSTD(3))
+--   Integer (status codes, counts, bytes):
+--     ADD COLUMN IF NOT EXISTS status UInt16 MATERIALIZED toUInt16OrZero(LogAttributes['status']) CODEC(ZSTD(3))
+--   Decimal (durations):
+--     ADD COLUMN IF NOT EXISTS duration_ms Float64 MATERIALIZED toFloat64OrZero(LogAttributes['duration_ms']) CODEC(ZSTD(3))
+--
+-- Don't hint trace_id/span_id: the agents already map them to TraceId/SpanId.
+--
+-- Indexes: none by default. The base schema's idx_timestamp makes time-bounded
+-- queries prune. Add a bloom_filter only for an ID you look up WITHOUT a time
+-- range (e.g. a request_id from a support ticket):
+--     ADD INDEX IF NOT EXISTS idx_request_id request_id TYPE bloom_filter(0.01) GRANULARITY 1
+-- Never put an index on client_ip: CIDR hunting uses the ip_hourly rollup
+-- (RunReveal's design, see clickstack-nginx/schema/custom_table.sql), and
+-- ngrambf/tokenbf/text indexes silently drop IPv6 matches before 26.10.
+-- -----------------------------------------------------------------------------
 
-
--- =============================================================================
--- Reference field mapping — sample_logs/nginx_json_logs.txt shape:
---   {"time": "17/May/2015:08:05:32 +0000", "remote_ip": "93.180.71.3",
---    "remote_user": "-", "request": "GET /downloads/product_1 HTTP/1.1",
---    "response": 304, "bytes": 0, "referrer": "-", "agent": "Debian APT-HTTP/1.3 ..."}
--- Detected mapping (see SKILL.md's wizard for how this gets decided):
---   Timestamp   <- time (parsed with format %d/%b/%Y:%H:%M:%S %z)
---   SeverityText <- not present; defaults to INFO/9 for all rows
---   ServiceName <- not present in the sample; ask the user for a static value
---                  (e.g. "app") same as nginx/apache's *_SERVICE_NAME pattern
---   Body        <- the raw JSON line, unmodified
---   LogAttributes <- the full parsed object (including time/response/etc.,
---                     accepting the documented duplication)
--- =============================================================================
+-- Example (the reference sample, sample_logs/nginx_json_logs.txt:
+-- remote_ip/response/bytes). Uncomment and adapt; examples/*.table.sql are
+-- complete wizard outputs.
+--
+-- ALTER TABLE logs.json_generic
+--     ADD COLUMN IF NOT EXISTS client_ip IPv6   MATERIALIZED toIPv6OrDefault(LogAttributes['remote_ip']) CODEC(ZSTD(3)),
+--     ADD COLUMN IF NOT EXISTS status    UInt16 MATERIALIZED toUInt16OrZero(LogAttributes['response'])    CODEC(ZSTD(3)),
+--     ADD COLUMN IF NOT EXISTS bytes     UInt64 MATERIALIZED toUInt64OrZero(LogAttributes['bytes'])       CODEC(ZSTD(3));

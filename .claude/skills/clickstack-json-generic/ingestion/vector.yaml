@@ -1,5 +1,5 @@
 # =============================================================================
-# vector.yaml — Generic NDJSON log ingestion for ClickStack (Path B)
+# vector.yaml — Generic NDJSON log ingestion for ClickStack → logs.json_generic
 # =============================================================================
 #
 # THIS FILE IS A TEMPLATE, not a fixed config like nginx/apache/syslog's.
@@ -40,11 +40,10 @@
 #                          service reliably; set this per deployment, same
 #                          pattern as nginx/apache's *_SERVICE_NAME env vars.
 #
-# LIVE-VALIDATED on Vector 0.64.0 (2026-12-14, prompt_plan.md I4): ran as clickstack_ingest,
-# 14 lines of sample_logs/nginx_json_logs.txt landed with LogAttributes intact,
-# and a non-JSON line went to the dead-letter file. Field-name
-# CUSTOMIZE points below match the reference sample; adapt before deploying
-# against your own data.
+# LIVE-VALIDATED 2026-12-15 (K5) on Vector 0.64 as clickstack_ingest on the canonical schema: 23 JSON lines
+# (flat, nested, arrays, unicode, level, trace_id) gave LogAttributes identical to the other
+# two agents except the documented edge cases; a non-JSON line went to the dead letter.
+# Field-name CUSTOMIZE points match the reference sample; adapt before deploying.
 # =============================================================================
 
 data_dir: "/var/lib/vector"
@@ -91,8 +90,8 @@ transforms:
       # 2. Parse the JSON line. On failure, route to the dead letter sink —
       #    same pattern as nginx/apache's parse-failure handling.
       parsed, err = parse_json(.message)
-      if err != null {
-        log("json-generic parse error: " + string!(err), level: "warn")
+      if err != null || !is_object(parsed) {
+        log("json-generic parse error: not a JSON object", level: "warn")
         abort
       }
 
@@ -103,14 +102,16 @@ transforms:
       #    seconds or millis — use from_unix_timestamp).
       .Timestamp = parse_timestamp(parsed.time, format: "%d/%b/%Y:%H:%M:%S %z") ?? now()
 
-      # 4. CUSTOMIZE — Severity field. Reference sample has none, so every row
-      #    defaults to INFO/9 (matches the schema column default). If your
-      #    data has a "level"/"severity"/"loglevel" field, map it here instead,
-      #    e.g.:
-      #      .SeverityText = upcase!(to_string(parsed.level) ?? "INFO")
-      #      .SeverityNumber = <derive from your logger's numeric/string scale>
-      .SeverityText = "INFO"
-      .SeverityNumber = 9
+      # 4. CUSTOMIZE — Severity field. Default: "level" (debug/info/warn/error/
+      #    fatal, any case); INFO/9 when absent (the reference sample has none).
+      #    Change the field name for "severity"/"loglevel", and the mapping for
+      #    numeric scales (e.g. Pino 30=info). Scale per common/COMMON.md §4:
+      #    FATAL 21, ERROR 17, WARN 13, INFO 9, DEBUG 5.
+      lvl = upcase(string(parsed.level) ?? "info")
+      if lvl == "WARNING" { lvl = "WARN" }
+      if lvl == "CRITICAL" { lvl = "FATAL" }
+      .SeverityNumber = if lvl == "FATAL" { 21 } else if lvl == "ERROR" { 17 } else if lvl == "WARN" { 13 } else if lvl == "DEBUG" { 5 } else { 9 }
+      .SeverityText = if .SeverityNumber == 9 { "INFO" } else { lvl }
 
       # 5. CUSTOMIZE — ServiceName. Reference sample has no service field —
       #    set a static value via env var, same pattern as nginx/apache.
@@ -118,21 +119,27 @@ transforms:
       #      .ServiceName = to_string(parsed.service) ?? get_env_var("JSON_SERVICE_NAME") ?? ""
       .ServiceName = get_env_var("JSON_SERVICE_NAME") ?? ""
 
-      # 6. CUSTOMIZE (optional) — trace correlation. Only set if your logs
-      #    include a trace/span ID (common field names: trace_id, traceId,
-      #    "trace.id", dd.trace_id for Datadog-instrumented apps). Left empty
-      #    by default since the reference sample has none. If present:
-      #      .TraceId = string(parsed.trace_id) ?? ""
-      #      .SpanId = string(parsed.span_id) ?? ""
-      .TraceId = ""
-      .SpanId = ""
+      # 6. CUSTOMIZE (optional) — trace correlation. Default: "trace_id" /
+      #    "span_id" when present (other common names: traceId, "trace.id",
+      #    dd.trace_id). Empty otherwise; never invent trace context.
+      .TraceId = string(parsed.trace_id) ?? ""
+      .SpanId = string(parsed.span_id) ?? ""
       .TraceFlags = 0
 
-      # 7. Store the FULL parsed object in LogAttributes, including fields
-      #    already extracted above (Timestamp/Severity/ServiceName) —
-      #    accepting minor duplication rather than deleting keys post-parse.
-      #    See schema/custom_table.sql header for why.
-      .LogAttributes = parsed
+      # 7. LogAttributes = the FULL parsed object, flattened to dot keys with
+      #    string values: {"user":{"id":7}} -> {"user.id": "7"}. This is the
+      #    canonical Map(LowCardinality(String), String) column, so HyperDX
+      #    Search, autocomplete (kv rollup) and Event Attributes all work.
+      #    Fields already extracted above stay in too (minor duplication).
+      #    Rules (identical in fluent-bit and fluentd, so all agents agree):
+      #      string -> as is; number/bool -> to_string; null -> "";
+      #      array or empty object -> JSON text (keys sorted).
+      #    Typed columns (IDs, IPs, numbers) are MATERIALIZED from these keys
+      #    in schema/custom_table.sql. For the JSON-type variant
+      #    (schema/json_type_variant.sql) use `.LogAttributes = parsed` instead.
+      .LogAttributes = map_values(flatten(object!(parsed), separator: ".")) -> |v| {
+        if is_string(v) { v } else if is_array(v) || is_object(v) { encode_json(v) } else { to_string(v) ?? "" }
+      }
 
       # 8. Cleanup.
       del(.message)

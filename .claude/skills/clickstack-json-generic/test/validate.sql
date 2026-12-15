@@ -4,8 +4,9 @@
 -- (time/remote_ip/remote_user/request/response/bytes/referrer/agent).
 -- =============================================================================
 -- Run each query via mcp-clickhouse run_query to verify data independently of
--- the dashboard. Prerequisites: logs.json_generic and both rollup MVs must
+-- the dashboard. Prerequisites: logs.json_generic and its rollup MVs must
 -- exist (schema/). Insert test data first for non-zero results.
+-- LogAttributes is a Map of flattened dot keys with String values.
 -- =============================================================================
 
 
@@ -28,9 +29,9 @@ SELECT uniq(ServiceName) AS unique_services
 FROM logs.json_generic
 WHERE Timestamp >= now() - INTERVAL 1 HOUR;
 
--- Tile 4: Unique Attribute Paths
-SELECT uniq(attr_path) AS unique_paths
-FROM logs.json_generic_paths_seen_15m
+-- Tile 4: Unique Attribute Keys
+SELECT uniq(attr_key) AS unique_keys
+FROM logs.json_generic_key_rollup_15m
 WHERE Timestamp >= now() - INTERVAL 1 HOUR;
 
 -- Tile 5: Events by Severity
@@ -46,11 +47,11 @@ WHERE Timestamp >= now() - INTERVAL 1 HOUR
 GROUP BY Timestamp
 ORDER BY Timestamp;
 
--- Tile 6: Top Attribute Paths (schema discovery)
-SELECT attr_path, sum(count) AS occurrences
-FROM logs.json_generic_paths_seen_15m
+-- Tile 6: Top Attribute Keys (schema discovery)
+SELECT attr_key, sum(count) AS occurrences
+FROM logs.json_generic_key_rollup_15m
 WHERE Timestamp >= now() - INTERVAL 1 HOUR
-GROUP BY attr_path
+GROUP BY attr_key
 ORDER BY occurrences DESC
 LIMIT 50;
 
@@ -63,51 +64,49 @@ LIMIT 100;
 
 
 -- -----------------------------------------------------------------------------
--- SECTION 2: Worked examples querying LogAttributes.<path> directly —
--- specific to sample_logs/nginx_json_logs.txt's actual fields. This is what
--- you'd write AFTER using Section 1's "Top Attribute Paths" to discover your
--- own real field names; these exact queries won't apply to a different
--- source's JSON shape.
+-- SECTION 2: Worked examples on sample_logs/nginx_json_logs.txt's fields. This
+-- is what you'd write AFTER "Top Attribute Keys" shows your real keys; these
+-- exact queries won't apply to a different JSON shape.
+-- Two ways to read a field:
+--   * a hinted typed column (schema/custom_table.sql), fast and numeric;
+--   * LogAttributes['key'], always available, but a String.
 -- -----------------------------------------------------------------------------
 
--- Status code distribution (dot notation on the JSON type — no map lookup
--- syntax needed, unlike nginx/apache's typed-column or Map-based approach).
-SELECT LogAttributes.response AS status, count() AS requests
+-- Status code distribution. With a `status` hint: GROUP BY status.
+SELECT toUInt16OrZero(LogAttributes['response']) AS status, count() AS requests
 FROM logs.json_generic
 WHERE Timestamp >= now() - INTERVAL 1 HOUR
 GROUP BY status
 ORDER BY status;
 
 -- Top client IPs.
-SELECT LogAttributes.remote_ip AS ip, count() AS requests
+SELECT LogAttributes['remote_ip'] AS ip, count() AS requests
 FROM logs.json_generic
 WHERE Timestamp >= now() - INTERVAL 1 HOUR
 GROUP BY ip
 ORDER BY requests DESC
 LIMIT 20;
 
--- Bytes sent over time.
-SELECT toStartOfMinute(Timestamp) AS ts, sum(LogAttributes.bytes) AS bytes_sent
+-- Bytes sent over time (numeric aggregation needs a cast on a Map value).
+SELECT toStartOfMinute(Timestamp) AS ts, sum(toUInt64OrZero(LogAttributes['bytes'])) AS bytes_sent
 FROM logs.json_generic
 WHERE Timestamp >= now() - INTERVAL 1 HOUR
 GROUP BY ts
 ORDER BY ts;
 
--- Full-text search over the raw line via idx_lower_body — JSONAllValues()
--- (a value-search equivalent to nginx/apache/syslog's Map-based
--- idx_log_attr_items) does not exist yet on this ClickHouse version
--- (confirmed live 2026-07-09 — see custom_table.sql's idx_attrs_paths
--- comment). Body search still covers "does this line contain X anywhere".
+-- Full-text search over the raw line (Body text index).
 SELECT count() FROM logs.json_generic
 WHERE Timestamp >= now() - INTERVAL 1 HOUR
-  AND lower(Body) LIKE '%apt-http%';
+  AND hasToken(lower(Body), 'debian');
 
--- Targeted search on a KNOWN path, once discovered via "Top Attribute Paths" —
--- this is the practical alternative to a value-wide index: add a real
--- bloom_filter/text index on the specific sub-column once you know it matters.
+-- Search one key's value. idx_log_attr_key (base schema) skips granules
+-- without the key; an exact match (= 'value') can also use idx_log_attr_items.
 SELECT count() FROM logs.json_generic
 WHERE Timestamp >= now() - INTERVAL 1 HOUR
-  AND LogAttributes.agent LIKE '%APT-HTTP%';
+  AND LogAttributes['agent'] LIKE '%APT-HTTP%';
+
+-- Nested JSON is flattened: {"user":{"id":7}} is LogAttributes['user.id'] = '7'.
+-- Arrays are JSON text: JSONExtractArrayRaw(LogAttributes['tags']).
 
 
 -- -----------------------------------------------------------------------------
@@ -127,5 +126,7 @@ WHERE Timestamp >= now() - INTERVAL 5 MINUTE;
 -- -----------------------------------------------------------------------------
 SELECT 'json_generic_events_per_min' AS name, count() AS rows FROM logs.json_generic_events_per_min
 UNION ALL
-SELECT 'json_generic_paths_seen_15m' AS name, count() AS rows FROM logs.json_generic_paths_seen_15m
+SELECT 'json_generic_kv_rollup_15m' AS name, count() AS rows FROM logs.json_generic_kv_rollup_15m
+UNION ALL
+SELECT 'json_generic_key_rollup_15m' AS name, count() AS rows FROM logs.json_generic_key_rollup_15m
 ORDER BY name;

@@ -3,55 +3,13 @@
 # Source shape: SSO / identity-provider auth events (NDJSON) (see examples/auth_events.sample.ndjson).
 # Generated from ingestion/vector.yaml with json_generic -> auth_events and the
 # Step 3 mapping filled in. The table must exist with the type hints in
-# examples/auth_events.table.sql.
+# examples/auth_events.table.sql
+# (ALTER-only, on the canonical base).
 # =============================================================================
-# =============================================================================
-# vector.yaml — Generic NDJSON log ingestion for ClickStack (Path B)
-# =============================================================================
-#
-# THIS FILE IS A TEMPLATE, not a fixed config like nginx/apache/syslog's.
-# It's written against sample_logs/nginx_json_logs.txt's concrete shape:
-#   {"time": "17/May/2015:08:05:32 +0000", "remote_ip": "93.180.71.3",
-#    "remote_user": "-", "request": "GET /downloads/product_1 HTTP/1.1",
-#    "response": 304, "bytes": 0, "referrer": "-", "agent": "..."}
-# The lines marked "CUSTOMIZE" below are exactly what changes per deployment —
-# see SKILL.md's detection wizard for how those field names get decided from
-# YOUR actual sample data before this file is finalized and deployed.
-#
-# Install Vector:
-#   curl --proto '=https' --tlsv1.2 -sSf https://sh.vector.dev | bash
-#
-# Run:
-#   vector --config .claude/skills/clickstack-json-generic/ingestion/vector.yaml
-#
-# Test against the reference sample:
-#   JSON_LOG_PATH=sample_logs/nginx_json_logs.txt \
-#   vector --config .claude/skills/clickstack-json-generic/ingestion/vector.yaml
-#
-# Credentials come from a Vector `file` secrets backend (the `secret:` block
-# below), referenced as SECRET[clickhouse.host|user|password]. Vector 0.57+
-# refuses ${VAR} interpolation unless started with a --dangerously-* flag, and
-# env vars are readable via /proc/<pid>/environ. Build the file from the .env
-# that clickstack-setup wrote, then install it on the Vector host with mode 600,
-# readable only by the user Vector runs as:
-#   python3 common/scripts/write_vector_secrets.py --out clickstack-secrets.json
-#   sudo install -m 600 -o vector clickstack-secrets.json /etc/vector/
-# It holds host (e.g. abc123.us-east-1.aws.clickhouse.cloud), user
-# (clickstack_ingest, insert-only; never `default`) and password.
-#
-# Log path: edit `include:` below (CUSTOMIZE). Default /var/log/app/app.log.
-#
-# Optional environment variables (read at runtime by VRL get_env_var(), so the
-# value is data, never spliced into config or VRL source):
-#   JSON_SERVICE_NAME     default: "" — generic JSON rarely self-identifies a
-#                          service reliably; set this per deployment, same
-#                          pattern as nginx/apache's *_SERVICE_NAME env vars.
-#
-# LIVE-VALIDATED on Vector 0.64.0 (2026-12-14, prompt_plan.md I4): ran as clickstack_ingest,
-# 14 lines of sample_logs/nginx_json_logs.txt landed with LogAttributes intact,
-# and a non-JSON line went to the dead-letter file. Field-name
-# CUSTOMIZE points below match the reference sample; adapt before deploying
-# against your own data.
+# Credentials: SECRET[clickhouse.*] from /etc/vector/clickstack-secrets.json (mode 600), built
+# with common/scripts/write_vector_secrets.py; see ingestion/vector.yaml's header.
+# LIVE-VALIDATED 2026-12-15 (K5) on Vector 0.64 as clickstack_ingest: the 10 sample lines
+# landed with the hinted typed columns equal to their LogAttributes keys and ip_hourly filled.
 # =============================================================================
 
 data_dir: "/var/lib/vector/auth_events"   # per pipeline: several Vector instances on one host must not share it
@@ -98,8 +56,8 @@ transforms:
       # 2. Parse the JSON line. On failure, route to the dead letter sink —
       #    same pattern as nginx/apache's parse-failure handling.
       parsed, err = parse_json(.message)
-      if err != null {
-        log("json-generic parse error: " + string!(err), level: "warn")
+      if err != null || !is_object(parsed) {
+        log("json-generic parse error: not a JSON object", level: "warn")
         abort
       }
 
@@ -123,11 +81,20 @@ transforms:
       .SpanId = ""
       .TraceFlags = 0
 
-      # 7. Store the FULL parsed object in LogAttributes, including fields
-      #    already extracted above (Timestamp/Severity/ServiceName) —
-      #    accepting minor duplication rather than deleting keys post-parse.
-      #    See schema/custom_table.sql header for why.
-      .LogAttributes = parsed
+      # 7. LogAttributes = the FULL parsed object, flattened to dot keys with
+      #    string values: {"user":{"id":7}} -> {"user.id": "7"}. This is the
+      #    canonical Map(LowCardinality(String), String) column, so HyperDX
+      #    Search, autocomplete (kv rollup) and Event Attributes all work.
+      #    Fields already extracted above stay in too (minor duplication).
+      #    Rules (identical in fluent-bit and fluentd, so all agents agree):
+      #      string -> as is; number/bool -> to_string; null -> "";
+      #      array or empty object -> JSON text (keys sorted).
+      #    Typed columns (IDs, IPs, numbers) are MATERIALIZED from these keys
+      #    in schema/custom_table.sql. For the JSON-type variant
+      #    (schema/json_type_variant.sql) use `.LogAttributes = parsed` instead.
+      .LogAttributes = map_values(flatten(object!(parsed), separator: ".")) -> |v| {
+        if is_string(v) { v } else if is_array(v) || is_object(v) { encode_json(v) } else { to_string(v) ?? "" }
+      }
 
       # 8. Cleanup.
       del(.message)

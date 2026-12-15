@@ -6,7 +6,8 @@
     "Real displayType enum for SQL tiles is only line | stacked_bar | table | number | pie — no 'search'. 'Recent Logs' uses table.",
     "'Events by Severity' will show a single flat 'INFO' bar for any deployment that didn't map a real severity field during ingestion setup (see ingestion configs' CUSTOMIZE points) — that's expected, not a bug."
   ],
-  "_extending_this_dashboard": "Once you know your real field names (from 'Top Attribute Paths' or by inspecting your source JSON directly), add tiles like: SELECT LogAttributes.status, count() FROM logs.json_generic WHERE $__timeFilter_ms(Timestamp) GROUP BY LogAttributes.status — dot notation works for nested paths too, e.g. LogAttributes.upstreams.trac-backend.peers for array-of-object fields (returns Array(JSON), use arrayJoin to flatten). See test/validate.sql for worked examples against sample_logs/nginx_json_logs.txt's actual fields (remote_ip, request, response, bytes, agent).",
+  "_k5_note": "K5 (2026-12-15): the table is on the canonical schema (LogAttributes Map, flattened dot keys). 'Unique/Top Attribute Keys' read json_generic_key_rollup_15m (was the JSON-type paths_seen rollup). On the JSON-type variant (schema/json_type_variant.sql) point those two tiles at <table>_paths_seen_15m / attr_path instead.",
+  "_extending_this_dashboard": "Once you know your fields (from 'Top Attribute Keys'), add tiles on the hinted typed columns (e.g. SELECT status, count() FROM logs.json_generic WHERE $__timeFilter_ms(Timestamp) GROUP BY status) or on any key with LogAttributes['key'] (a String: wrap in toFloat64OrZero() for numbers). See test/validate.sql Section 2.",
 
   "id": "6a4ee00273fd79008bd2dc46",
   "name": "JSON Generic Overview",
@@ -59,13 +60,13 @@
     },
     {
       "id": "6a4ee00273fd79008bd2dc42",
-      "name": "Unique Attribute Paths",
+      "name": "Unique Attribute Keys",
       "x": 16, "y": 0, "w": 4, "h": 3,
-      "_description": "How many distinct JSON field paths have been seen — a rough schema-complexity gauge.",
+      "_description": "How many distinct LogAttributes keys (flattened JSON paths) have been seen — a rough schema-complexity gauge.",
       "config": {
         "configType": "sql", "displayType": "number",
         "connectionId": "69c188d82d0b5aa1a07fb49f",
-        "sqlTemplate": "SELECT uniq(attr_path) AS value FROM logs.json_generic_paths_seen_15m WHERE $__timeFilter(Timestamp)",
+        "sqlTemplate": "SELECT uniq(attr_key) AS value FROM logs.json_generic_key_rollup_15m WHERE $__timeFilter(Timestamp)",
         "numberFormat": { "output": "number", "thousandSeparated": true }
       }
     },
@@ -82,13 +83,13 @@
     },
     {
       "id": "6a4ee00273fd79008bd2dc44",
-      "name": "Top Attribute Paths",
+      "name": "Top Attribute Keys",
       "x": 0, "y": 8, "w": 12, "h": 6,
-      "_description": "Schema discovery tool — shows which JSON field paths actually exist in your data. Use this to find real field names before writing custom tiles.",
+      "_description": "Schema discovery tool — shows which LogAttributes keys (flattened JSON paths) actually exist in your data. Use this to find real field names before writing custom tiles.",
       "config": {
         "configType": "sql", "displayType": "table",
         "connectionId": "69c188d82d0b5aa1a07fb49f",
-        "sqlTemplate": "SELECT attr_path, sum(count) AS occurrences FROM logs.json_generic_paths_seen_15m WHERE $__timeFilter(Timestamp) GROUP BY attr_path ORDER BY occurrences DESC LIMIT 50"
+        "sqlTemplate": "SELECT attr_key, sum(count) AS occurrences FROM logs.json_generic_key_rollup_15m WHERE $__timeFilter(Timestamp) GROUP BY attr_key ORDER BY occurrences DESC LIMIT 50"
       }
     },
     {

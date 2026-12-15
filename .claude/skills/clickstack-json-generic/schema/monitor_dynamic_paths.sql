@@ -1,8 +1,8 @@
 -- =============================================================================
 -- monitor_dynamic_paths.sql — Monitor and adjust JSON type dynamic-path usage
 -- =============================================================================
--- logs.json_generic's LogAttributes column is JSON(max_dynamic_paths = 128)
--- (see schema/custom_table.sql for why 128, not ClickHouse's bare-type default
+-- JSON-TYPE VARIANT ONLY. That variant's LogAttributes is JSON(max_dynamic_paths = 128)
+-- (see schema/json_type_variant.sql for why 128, not ClickHouse's bare-type default
 -- of 1024). This file is the operational counterpart: check how many dynamic
 -- paths/files are actually being created per part, and how to adjust the cap
 -- if your data's real path cardinality turns out higher or lower than 128.
@@ -40,7 +40,7 @@ LIMIT 20;
 -- Rising over time means real path cardinality is growing; if it's
 -- consistently near or over 128 * (number of parts), dynamic paths are likely
 -- saturating and more data is landing in shared storage (still correct,
--- slower for those specific paths — see custom_table.sql's comment).
+-- slower for those specific paths — see json_type_variant.sql's comment).
 -- -----------------------------------------------------------------------------
 SELECT
     table,
@@ -79,7 +79,7 @@ LIMIT 10;
 -- OPTION A (safer, recommended first) — no immediate rewrite. Only affects
 -- future merges: existing parts consolidate toward the new cap gradually as
 -- normal background merges happen. Requires ClickHouse 25.8+ (matches the
--- merge_max_dynamic_subcolumns_in_* settings already set in custom_table.sql).
+-- merge_max_dynamic_subcolumns_in_* settings already set in json_type_variant.sql).
 -- Very large parts that no longer merge naturally won't be affected by this
 -- alone.
 -- -----------------------------------------------------------------------------
@@ -109,12 +109,12 @@ LIMIT 10;
 -- Which direction to adjust:
 --   Query 1/2 above consistently near/over the cap, few paths actually
 --   queried  -> LOWER max_dynamic_paths (more goes to shared data, which is
---               fine for rarely-queried paths — see custom_table.sql).
+--               fine for rarely-queried paths — see json_type_variant.sql).
 --   Real path cardinality is well under 128 and stable                 -> LEAVE
 --               as-is; no action needed, 128 has headroom.
 --   Specific, frequently-queried paths keep falling into shared data because
 --   cardinality is genuinely > 128 distinct paths                      -> RAISE
 --               max_dynamic_paths, or add explicit type hints for just the
---               hot paths (see custom_table.sql's header comment on type
+--               hot paths (see json_type_variant.sql's header comment on type
 --               hints via JSON(max_dynamic_paths=N, known_field Type, ...)).
 -- -----------------------------------------------------------------------------
