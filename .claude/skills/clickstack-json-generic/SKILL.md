@@ -226,6 +226,26 @@ discovery. Once data is flowing, we can add tiles on your typed columns or on an
 
 Verify: `clickstack_query_tiles` → every tile `ok` (empty is fine before data).
 
+### Step 6b — Service Overview dashboard (offer only for request logs)
+
+Offer this only when Step 3 hinted all three of: an HTTP **status** column (`UInt16`), a
+**duration** column (ms, `Float64`) and an **endpoint** field (route template preferred over raw
+path; combine method + route with `concat(...)` when both exist). Then build it from
+`mcp/service_overview.json`:
+
+1. Replace the tokens listed in its `_tokens` (`<logSourceId>`, `<connectionId>`,
+   `__STATUS__`, `__DURATION__`, `__ENDPOINT__`, …).
+2. Drop tiles whose `_requires` names a group the source lacks: `tenant` (a tenant column) and
+   `jobs` (job type, state with `started`/`failed`, and a queue-wait number).
+3. `<traceSourceId>`: a trace source whose TraceId matches this source's. If there is none, drop
+   the Slowest-requests `onClick` (the table still shows TraceId). If there is one, also set this
+   log source's `traceSourceId`, and the trace source's `logSourceId`, with `clickstack_save_source`
+   (a full replace: resend the described config), so HyperDX can pivot log ↔ trace.
+4. Strip every `_`-prefixed key, name it "Service Overview — <table>", `clickstack_save_dashboard`.
+
+Verify: `clickstack_query_tiles` → every tile `ok`. Every tile counts only rows with
+`status > 0`, so non-request lines in the same table (e.g. job lines) don't dilute the rates.
+
 ---
 
 ## Step 7 — Create alert (optional, conditional on severity mapping)
@@ -235,6 +255,13 @@ Only offer this if Step 3 found a real severity field. If not, tell the user why
 
 If proceeding: `clickstack_save_alert` using `mcp/alerts.json`, filling in real
 `dashboardId`/`tileId` from Step 6.
+
+### Step 7b — 5xx error-rate alert (with Step 6b)
+
+If Step 6b ran, offer the `service_error_rate` entry of `mcp/alerts.json`. It is an **inline**
+alert (`source: "inline"`): it carries its own chartConfig (5xx ÷ requests × 100, the same
+formula as the dashboard's Error rate tile), so it doesn't break when the dashboard is edited.
+Fill `<logSourceId>` and `__STATUS__`, then `clickstack_save_alert`. It needs no severity field.
 
 ---
 
@@ -309,5 +336,6 @@ SKILL.md for the exact pattern; identical here.
 | `ingestion/fluent-bit.conf` + `parsers.conf` + `severity_service.lua` | Fluent Bit template | Yes (K5, Fluent Bit 5.2.1) |
 | `ingestion/fluentd.conf` | Fluentd template (legacy) | Yes (K5, Fluentd 1.20) |
 | `mcp/dashboard.json` | 8-tile starter dashboard | Yes (K5: 8/8 tiles) |
-| `mcp/alerts.json` | 1 conditional error-rate alert | Yes (D3, confirmed firing) |
+| `mcp/service_overview.json` | Service Overview template (request logs: req/s, error rate, p50/95/99 by endpoint, tenants, slowest requests → trace, jobs) | Yes (J6: 12/12 tiles on app_logs) |
+| `mcp/alerts.json` | Severity error-rate alert (tile) + 5xx error-rate alert (inline, with Service Overview) | Yes (D3 and J6, both confirmed firing) |
 | `test/validate.sql` | Generic tile queries + worked `LogAttributes['key']` examples | Yes (K5) |

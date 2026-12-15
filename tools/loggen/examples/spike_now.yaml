@@ -1,0 +1,16 @@
+# One hour ending at --end (default now) with a deploy_spike that ends 2 minutes before it:
+# validates alerts on live data (task J6). Load only the app_logs (+ traces) targets so the
+# edge 5xx don't trip the nginx alerts:
+#   python -m tools.loggen --config tools/loggen/examples/spike_now.yaml --out out/spike
+#   python -m tools.loggen.load --run out/spike --targets app_logs,traces
+extends: baseline.yaml
+duration: 1h
+end: now
+
+scenarios:
+  - name: deploy_spike
+    offset: 22m
+    duration: 20m
+    version: "2026.12.2"
+    error_rate: 0.3
+    endpoints: ["GET /v1/employees", "GET /v1/employees/{id}", "PATCH /v1/employees/{id}"]

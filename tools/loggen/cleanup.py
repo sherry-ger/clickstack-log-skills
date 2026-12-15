@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .ch import CH, quote
-from .load import REPO, TARGETS, run_filter, run_services, window_sql
+from .load import REPO, run_filter, run_services, select_targets, window_sql
 
 BASE_TTL_DAYS = 30  # common/schema/otel_logs_base.sql
 
@@ -73,6 +73,7 @@ def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--run", required=True)
     ap.add_argument("--check-env", default=str(REPO / ".env.loggen"))
+    ap.add_argument("--targets", help="comma list of target names, as given to load (default all)")
     a = ap.parse_args(argv)
     truth = json.loads((Path(a.run) / "ground_truth.json").read_text())
     ch = CH(a.check_env)
@@ -80,7 +81,7 @@ def main(argv=None) -> None:
     w0, w1 = window_sql(truth)
     print(f"run {truth['run_id']}: window {truth['window']['start']} .. {truth['window']['end']}, "
           f"rollup days [{d0}, {d1})")
-    for t in TARGETS:
+    for t in select_targets(a.targets):
         where = run_filter(truth, t.streams)
         before = ch.scalar(f"SELECT count() FROM logs.{t.table} WHERE {where}")
         ch.query(f"DELETE FROM logs.{t.table} WHERE {where}", lightweight_deletes_sync=2)

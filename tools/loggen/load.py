@@ -66,6 +66,17 @@ TARGETS = [
 ]
 
 
+def select_targets(names: str | None) -> list[Target]:
+    """--targets app_logs,traces → those targets only (default: all)."""
+    if not names:
+        return TARGETS
+    wanted = [n.strip() for n in names.split(",")]
+    unknown = [n for n in wanted if n not in {t.name for t in TARGETS}]
+    if unknown:
+        sys.exit(f"unknown target(s) {unknown}; known: {[t.name for t in TARGETS]}")
+    return [t for t in TARGETS if t.name in wanted]
+
+
 def run_services(truth: dict, streams: list[str]) -> str:
     """Quoted, comma-separated ServiceNames of the streams (a stream may map to several)."""
     names = []
@@ -128,7 +139,10 @@ def main(argv=None) -> None:
     ap.add_argument("--env-file", default=str(REPO / ".env"), help="ingest credentials for Vector")
     ap.add_argument("--check-env", default=str(REPO / ".env.loggen"), help="credentials for row counts")
     ap.add_argument("--stall", type=int, default=60, help="stop after this many seconds without progress")
+    ap.add_argument("--targets", help="comma list of target names (nginx, app_logs, auth_events, traces); "
+                                      "default all. E.g. a now-dated spike without tripping nginx alerts")
     a = ap.parse_args(argv)
+    targets = select_targets(a.targets)
     run = Path(a.run).resolve()
     truth = json.loads((run / "ground_truth.json").read_text())
     ch = CH(a.check_env)
@@ -136,9 +150,9 @@ def main(argv=None) -> None:
         sys.exit("vector not found in PATH")
     otelcol = otelcol_bin()
 
-    expected = {t.table: sum(truth["counts"][s] for s in t.streams) for t in TARGETS}
+    expected = {t.table: sum(truth["counts"][s] for s in t.streams) for t in targets}
     already = {t.table: ch.scalar(f"SELECT count() FROM logs.{t.table} WHERE {run_filter(truth, t.streams)}")
-               for t in TARGETS}
+               for t in targets}
     if any(already.values()):
         sys.exit(f"run {truth['run_id']} already has rows {already}; run cleanup first")
     manifest = run / "load_manifest.json"
@@ -151,7 +165,7 @@ def main(argv=None) -> None:
     try:
         subprocess.run([sys.executable, "-I", str(REPO / "common/scripts/write_vector_secrets.py"),
                         "--env-file", a.env_file, "--out", str(secrets)], check=True, capture_output=True)
-        for t in TARGETS:
+        for t in targets:
             work = work_root / t.name
             (work / "data").mkdir(parents=True)
             log = open(work / "agent.log", "w")
@@ -177,7 +191,7 @@ def main(argv=None) -> None:
                 if p.poll() is not None:
                     raise RuntimeError(f"{name} agent exited early with {p.returncode}; see {work_root}/{name}/agent.log")
             counts = {t.table: ch.scalar(f"SELECT count() FROM logs.{t.table} WHERE {run_filter(truth, t.streams)}")
-                      for t in TARGETS}
+                      for t in targets}
             if counts == expected:
                 break
             if counts != prev:
@@ -203,7 +217,7 @@ def main(argv=None) -> None:
     shutil.rmtree(keep, ignore_errors=True)
     report = {"run_id": truth["run_id"], "window": truth["window"], "tables": {}}
     leaked = False
-    for t in TARGETS:
+    for t in targets:
         work = work_root / t.name
         log = (work / "agent.log").read_text(errors="replace")
         dead = sum(len(f.read_text().splitlines()) for f in work.glob("*dead_letter*"))

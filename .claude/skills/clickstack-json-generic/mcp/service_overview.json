@@ -1,0 +1,165 @@
+{
+  "_note": "Service Overview template (task J6). Offered by SKILL.md Step 6b when Step 3 hinted a status, a duration and an endpoint field. Replace the tokens below, drop tiles whose _requires lists a field group the source lacks, strip every key starting with '_', then clickstack_save_dashboard. Live-verified on logs.app_logs: see _verified.",
+  "_tokens": {
+    "<logSourceId>": "the log source registered in Step 5",
+    "<traceSourceId>": "a trace source sharing TraceId with this log source (the Slowest Requests row click opens it); without one, drop that tile's onClick",
+    "<connectionId>": "connection of the log source",
+    "__STATUS__": "typed HTTP status column, e.g. status (UInt16; 0 on non-request rows, which every tile excludes)",
+    "__DURATION__": "typed duration column in ms, e.g. duration_ms (Float64)",
+    "__ENDPOINT__": "endpoint expression, e.g. concat(LogAttributes['method'], ' ', LogAttributes['endpoint']) or LogAttributes['route']",
+    "__TENANT__": "typed tenant column, e.g. tenant_id (group 'tenant')",
+    "__JOB_TYPE__": "e.g. LogAttributes['job_type'] (group 'jobs')",
+    "__JOB_STATE__": "e.g. LogAttributes['state']; the tiles expect states 'started' and 'failed' (group 'jobs')",
+    "__JOB_WAIT__": "queue wait in ms as a number, e.g. toFloat64OrZero(LogAttributes['wait_ms']) (group 'jobs')"
+  },
+  "_verified": "2026-12-15 on logs.app_logs (app_logs source + otel_traces trace source), loggen deploy_spike ending at now-2m: query_tiles 12/12 ok with data; slowest-request trace_id resolved by clickstack_trace_waterfall with the slow db span.",
+  "name": "Service Overview",
+  "tags": ["json-generic", "service-overview"],
+  "tiles": [
+    {
+      "name": "Requests",
+      "x": 0, "y": 0, "w": 6, "h": 3,
+      "config": {
+        "displayType": "number", "sourceId": "<logSourceId>",
+        "select": [{"aggFn": "count", "alias": "Requests", "where": "__STATUS__ > 0", "whereLanguage": "sql"}],
+        "numberFormat": {"output": "number", "average": true}
+      }
+    },
+    {
+      "name": "Avg req/s",
+      "x": 6, "y": 0, "w": 6, "h": 3,
+      "config": {
+        "configType": "sql", "displayType": "number",
+        "connectionId": "<connectionId>", "sourceId": "<logSourceId>",
+        "sqlTemplate": "SELECT round(count() / greatest(($__toTime - $__fromTime) / 1000, 1), 2) AS \"req/s\" FROM $__sourceTable WHERE $__timeFilter_ms(Timestamp) AND __STATUS__ > 0 AND $__filters LIMIT 1"
+      }
+    },
+    {
+      "name": "Error rate % (5xx)",
+      "x": 12, "y": 0, "w": 6, "h": 3,
+      "config": {
+        "displayType": "number", "sourceId": "<logSourceId>",
+        "select": [
+          {"aggFn": "count", "alias": "5xx", "where": "__STATUS__ >= 500", "whereLanguage": "sql"},
+          {"aggFn": "count", "alias": "Requests", "where": "__STATUS__ > 0", "whereLanguage": "sql"}
+        ],
+        "formulas": [{"expression": "A / B * 100", "alias": "Error rate %"}],
+        "numberFormat": {"output": "number", "mantissa": 2, "unit": "%"},
+        "colorRules": [{"operator": "gte", "value": 5, "color": "chart-error", "label": "Alerting"}]
+      }
+    },
+    {
+      "name": "p95 latency",
+      "x": 18, "y": 0, "w": 6, "h": 3,
+      "config": {
+        "displayType": "number", "sourceId": "<logSourceId>",
+        "select": [{"aggFn": "quantile", "level": "0.95", "valueExpression": "__DURATION__", "alias": "p95", "where": "__STATUS__ > 0", "whereLanguage": "sql"}],
+        "numberFormat": {"output": "duration", "factor": 0.001}
+      }
+    },
+    {
+      "name": "Requests/s",
+      "x": 0, "y": 3, "w": 12, "h": 5,
+      "config": {
+        "configType": "sql", "displayType": "line",
+        "connectionId": "<connectionId>", "sourceId": "<logSourceId>",
+        "sqlTemplate": "SELECT $__timeInterval(Timestamp) AS ts, count() / $__interval_s AS \"req/s\" FROM $__sourceTable WHERE $__timeFilter_ms(Timestamp) AND __STATUS__ > 0 AND $__filters GROUP BY ts ORDER BY ts LIMIT 10000"
+      }
+    },
+    {
+      "name": "Error rate % over time",
+      "x": 12, "y": 3, "w": 12, "h": 5,
+      "config": {
+        "displayType": "line", "sourceId": "<logSourceId>",
+        "select": [
+          {"aggFn": "count", "alias": "5xx", "where": "__STATUS__ >= 500", "whereLanguage": "sql"},
+          {"aggFn": "count", "alias": "Requests", "where": "__STATUS__ > 0", "whereLanguage": "sql"}
+        ],
+        "formulas": [{"expression": "A / B * 100", "alias": "Error rate %"}],
+        "showOperandSeries": false
+      }
+    },
+    {
+      "name": "Latency by endpoint (ms)",
+      "x": 0, "y": 8, "w": 14, "h": 7,
+      "config": {
+        "displayType": "table", "sourceId": "<logSourceId>",
+        "groupBy": "__ENDPOINT__",
+        "select": [
+          {"aggFn": "count", "alias": "Requests", "where": "__STATUS__ > 0", "whereLanguage": "sql"},
+          {"aggFn": "quantile", "level": "0.5", "valueExpression": "__DURATION__", "alias": "p50", "where": "__STATUS__ > 0", "whereLanguage": "sql"},
+          {"aggFn": "quantile", "level": "0.95", "valueExpression": "__DURATION__", "alias": "p95", "where": "__STATUS__ > 0", "whereLanguage": "sql"},
+          {"aggFn": "quantile", "level": "0.99", "valueExpression": "__DURATION__", "alias": "p99", "where": "__STATUS__ > 0", "whereLanguage": "sql"},
+          {"aggFn": "count", "alias": "5xx", "where": "__STATUS__ >= 500", "whereLanguage": "sql"}
+        ],
+        "having": "Requests > 0",
+        "orderBy": "p95 DESC",
+        "groupByColumnsOnLeft": true,
+        "numberFormat": {"output": "number", "mantissa": 1}
+      }
+    },
+    {
+      "name": "p95 by endpoint over time",
+      "x": 14, "y": 8, "w": 10, "h": 7,
+      "config": {
+        "displayType": "line", "sourceId": "<logSourceId>",
+        "groupBy": "__ENDPOINT__",
+        "select": [{"aggFn": "quantile", "level": "0.95", "valueExpression": "__DURATION__", "alias": "p95 ms", "where": "__STATUS__ > 0", "whereLanguage": "sql"}],
+        "seriesLimit": 8
+      }
+    },
+    {
+      "_requires": ["tenant"],
+      "name": "Top tenants",
+      "x": 0, "y": 15, "w": 10, "h": 7,
+      "config": {
+        "displayType": "table", "sourceId": "<logSourceId>",
+        "groupBy": "__TENANT__",
+        "select": [
+          {"aggFn": "count", "alias": "Requests", "where": "__STATUS__ > 0", "whereLanguage": "sql"},
+          {"aggFn": "count", "alias": "5xx", "where": "__STATUS__ >= 500", "whereLanguage": "sql"},
+          {"aggFn": "quantile", "level": "0.95", "valueExpression": "__DURATION__", "alias": "p95 ms", "where": "__STATUS__ > 0", "whereLanguage": "sql"}
+        ],
+        "having": "Requests > 0",
+        "orderBy": "Requests DESC",
+        "groupByColumnsOnLeft": true,
+        "numberFormat": {"output": "number", "mantissa": 1}
+      }
+    },
+    {
+      "name": "Slowest requests (click a row to open its trace)",
+      "x": 10, "y": 15, "w": 14, "h": 7,
+      "config": {
+        "configType": "sql", "displayType": "table",
+        "connectionId": "<connectionId>", "sourceId": "<logSourceId>",
+        "sqlTemplate": "SELECT Timestamp, ServiceName, __ENDPOINT__ AS endpoint, __STATUS__ AS status, __DURATION__ AS duration_ms, TraceId FROM $__sourceTable WHERE $__timeFilter_ms(Timestamp) AND __STATUS__ > 0 AND $__filters ORDER BY __DURATION__ DESC LIMIT 25",
+        "onClick": {
+          "type": "search",
+          "target": {"mode": "id", "id": "<traceSourceId>"},
+          "whereLanguage": "sql",
+          "filters": [{"kind": "expressionTemplate", "expression": "TraceId", "template": "{{TraceId}}"}]
+        }
+      }
+    },
+    {
+      "_requires": ["jobs"],
+      "name": "Queue wait p95 by job type (ms)",
+      "x": 0, "y": 22, "w": 12, "h": 5,
+      "config": {
+        "displayType": "line", "sourceId": "<logSourceId>",
+        "groupBy": "__JOB_TYPE__",
+        "select": [{"aggFn": "quantile", "level": "0.95", "valueExpression": "__JOB_WAIT__", "alias": "wait p95", "where": "__JOB_STATE__ = 'started'", "whereLanguage": "sql"}]
+      }
+    },
+    {
+      "_requires": ["jobs"],
+      "name": "Job failures by type",
+      "x": 12, "y": 22, "w": 12, "h": 5,
+      "config": {
+        "displayType": "stacked_bar", "sourceId": "<logSourceId>",
+        "groupBy": "__JOB_TYPE__",
+        "select": [{"aggFn": "count", "alias": "Failures", "where": "__JOB_STATE__ = 'failed'", "whereLanguage": "sql"}]
+      }
+    }
+  ]
+}

@@ -195,14 +195,31 @@ Once you know your keys, add tiles on the typed columns or on `LogAttributes['ke
 
 ---
 
-## Alert (optional)
+## Dashboard — Service Overview (request logs, 12 tiles)
 
-| Alert | Condition | Window |
-|-------|-----------|--------|
-| High Error Rate | > 5% of events are ERROR/FATAL severity | 5 minutes |
+Offered when the source has a status, a duration and an endpoint field (`SKILL.md` Step 6b),
+from `mcp/service_overview.json`. Every tile counts only rows with `status > 0`.
 
-Only useful if a real severity field was mapped — otherwise every event is INFO and this alert
-never fires. `SKILL.md` tells the user this before offering it.
+| Tile | Purpose |
+|------|---------|
+| Requests, Avg req/s, Error rate % (5xx), p95 latency | KPIs |
+| Requests/s, Error rate % over time | Trends (req/s is count ÷ bucket seconds) |
+| Latency by endpoint (p50/p95/p99, 5xx), p95 by endpoint over time | Which endpoint is slow or failing |
+| Top tenants | Requests, 5xx and p95 per tenant (needs a tenant column) |
+| Slowest requests | Top 25 by duration with TraceId; a row click opens the trace |
+| Queue wait p95 by job type, Job failures by type | Background jobs (needs job type/state/wait fields) |
+
+---
+
+## Alerts (optional)
+
+| Alert | Condition | Window | Source |
+|-------|-----------|--------|--------|
+| High Error Rate | > 5% of events are ERROR/FATAL severity | 5 minutes | tile (JSON Generic Overview) |
+| 5xx error rate | > 5% of requests return 5xx | 5 minutes | inline (with Service Overview) |
+
+The severity alert is only useful if a real severity field was mapped — otherwise every event
+is INFO and it never fires. `SKILL.md` tells the user this before offering it.
 
 ---
 
