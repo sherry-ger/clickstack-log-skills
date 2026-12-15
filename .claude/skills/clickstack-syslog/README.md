@@ -8,7 +8,7 @@ or any similar phrase.
 **Status:** Path B's schema, dashboard, and alerts were applied to live ClickHouse
 Cloud and validated in Task D2 (both alerts confirmed firing). Path B's two **Vector**
 configs were live-validated on Vector 0.64.0 in I4 (2026-12-14). The Fluent Bit and Fluentd
-configs are not yet live-validated. Path C was built and validated end-to-end in Phase H: table,
+configs were live-validated in I4b (Fluent Bit 5.2.1, Fluentd 1.20). Path C was built and validated end-to-end in Phase H: table,
 gateway config (both pipelines), 4 rollup MVs, 16-tile dashboard, and 2 alerts, all
 live-verified.
 

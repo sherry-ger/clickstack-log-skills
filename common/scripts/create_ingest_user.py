@@ -109,7 +109,12 @@ def main() -> None:
         f"CREATE ROLE IF NOT EXISTS {ROLE}",
         *GRANTS,
         # OR REPLACE makes re-running this script a password rotation.
-        f"CREATE USER OR REPLACE {USER} IDENTIFIED WITH sha256_password BY '{password}'",
+        f"CREATE USER OR REPLACE {USER} IDENTIFIED WITH sha256_password BY '{password}' "
+        # An agent retry can resend a block ClickHouse already stored. The base
+        # table drops it as a duplicate, but by default the rollup views still
+        # count it, so dashboards double-count while the base table is right
+        # (proven live, prompt_plan.md I4b). This makes the views dedup too.
+        "SETTINGS deduplicate_blocks_in_dependent_materialized_views = 1",
         f"GRANT {ROLE} TO {USER}",
         f"SET DEFAULT ROLE {ROLE} TO {USER}",
     ]

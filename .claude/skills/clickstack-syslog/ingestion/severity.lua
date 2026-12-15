@@ -48,9 +48,16 @@ function enrich(tag, timestamp, record)
     record["hostname"] = record["host"] or ""
     record["appname"]  = record["ident"] or ""
     record["procid"]   = tostring(record["pid"] or "")
+    if record["procid"] == "-" then record["procid"] = "" end
     record["msgid"]    = record["msgid"] or ""
+    if record["msgid"] == "-" then record["msgid"] = "" end
     record["message"]  = record["message"] or ""
-    record["structured_data"] = ""   -- RFC 5424 SD not flattened here; extend if needed
+    -- RFC 5424 structured data, raw as sent ("[id k=\"v\"]..."); "-" means none.
+    -- (Vector's config stores it as JSON instead; both fit the String column.)
+    local sd = record["extradata"]
+    if sd == nil or sd == "-" then sd = "" end
+    record["structured_data"] = sd
+    record["extradata"] = nil
 
     -- Body: reconstruct from parsed parts (Fluent Bit's syslog input doesn't
     -- retain a single raw-line field once parsed).

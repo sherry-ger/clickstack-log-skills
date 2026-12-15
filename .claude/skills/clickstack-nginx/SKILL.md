@@ -342,9 +342,10 @@ gateway is Path C.
 **Fluent Bit (Path B):**
 - Output `ingestion/fluent-bit.conf`, `ingestion/parsers.conf`, `ingestion/severity.lua`
 - Tell the user to update the two path placeholders in fluent-bit.conf:
-  `Parsers_File` and `script` (absolute paths required)
-- Set env vars: `CLICKHOUSE_HOST`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`,
-  `NGINX_LOG_PATH`, `NGINX_SERVICE_NAME`
+  `Parsers_File` and `script` (absolute paths required), and fill the CUSTOMIZE `Path`
+  (Fluent Bit `${VAR}` has no default syntax, so the log path is a literal)
+- Set env vars: `CLICKHOUSE_HOST`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`; optional
+  `NGINX_SERVICE_NAME`, `NGINX_SERVICE_HOST`
 
 **Fluentd (Path B):**
 - Output `ingestion/fluentd.conf`

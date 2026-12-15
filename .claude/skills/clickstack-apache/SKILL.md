@@ -224,9 +224,10 @@ Based on the user's answer in Step 2:
 **Fluent Bit:**
 - Output `ingestion/fluent-bit.conf`, `ingestion/parsers.conf`, `ingestion/severity.lua`
 - Tell the user to update the two path placeholders in fluent-bit.conf:
-  `Parsers_File` and `script` (absolute paths required)
-- Env vars: `CLICKHOUSE_HOST`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`,
-  `APACHE_LOG_PATH`, `APACHE_SERVICE_NAME`
+  `Parsers_File` and `script` (absolute paths required), and fill the CUSTOMIZE `Path`
+  (Fluent Bit `${VAR}` has no default syntax, so the log path is a literal)
+- Env vars: `CLICKHOUSE_HOST`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`; optional
+  `APACHE_SERVICE_NAME`, `APACHE_SERVICE_HOST`
 
 **Fluentd:**
 - Output `ingestion/fluentd.conf`
@@ -290,10 +291,10 @@ Tell the user:
 | `schema/otel_materialized_cols.sql` | Shelved Path A: materialized cols on `otel_logs`, not offered | No |
 | `schema/rollup_mvs.sql` | 6 MVs: 2 metadata + 4 analytical | No |
 | `ingestion/vector.yaml` | Vector pipeline (recommended) | Yes (I4, Vector 0.64.0) |
-| `ingestion/fluent-bit.conf` | Fluent Bit pipeline | No |
+| `ingestion/fluent-bit.conf` | Fluent Bit pipeline | Yes (I4b, Fluent Bit 5.2.1) |
 | `ingestion/parsers.conf` | Fluent Bit apache combined parser | No |
 | `ingestion/severity.lua` | Fluent Bit Lua enrichment filter | No |
-| `ingestion/fluentd.conf` | Fluentd pipeline (legacy) | No |
+| `ingestion/fluentd.conf` | Fluentd pipeline (legacy) | Yes (I4b, Fluentd 1.20) |
 | `ingestion/otel-collector.yaml` | Shelved Path A, validate-only, not offered | No |
 | `mcp/dashboard.json` | 20-tile Apache Overview dashboard (DRAFT) | No |
 | `mcp/alerts.json` | 2 threshold alerts (DRAFT) | No |

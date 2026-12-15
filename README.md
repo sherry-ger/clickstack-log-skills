@@ -21,9 +21,10 @@ ClickHouse Cloud and verified with test data — not just authored. See
 during validation and how it was fixed.
 
 Ingestion configs are validated separately. **Live-ingested as the insert-only user:** all 5
-Vector configs (Vector 0.64.0) and both Path C OTel gateways (otelcol-contrib 0.167.0).
-**Not yet live-ingested:** the Fluent Bit and Fluentd configs (prompt_plan.md I4b). The Path A
-`otel-collector.yaml` files are shelved and only pass `validate`.
+Vector configs (Vector 0.64.0), all 4 Fluent Bit configs (5.2.1), all 4 Fluentd configs (1.20),
+and both Path C OTel gateways (otelcol-contrib 0.167.0). Fluent Bit and Fluentd have no SSH Auth
+config; use Vector or Path C for that. The Path A `otel-collector.yaml` files are shelved and
+only pass `validate`.
 
 **Known gap:** registering a ClickHouse table as a HyperDX "data source" (
 required for the Search tab to show anything) has no working MCP tool or REST

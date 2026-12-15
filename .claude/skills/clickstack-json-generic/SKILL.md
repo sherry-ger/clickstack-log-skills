@@ -254,10 +254,9 @@ awkward here):**
 - Optional env var (read at runtime by VRL): `JSON_SERVICE_NAME`
 
 **Fluent Bit:** `ingestion/fluent-bit.conf` + `parsers.conf` +
-`severity_service.lua` — edit the Lua CUSTOMIZE points. Note the file's own
-caveat about `LogAttributes` population requiring `cjson` — check availability
-before recommending this path if the user specifically needs the full
-LogAttributes object preserved.
+`severity_service.lua` — edit the Lua CUSTOMIZE points, the event-time
+`Time_Key`/`Time_Format` in `parsers.conf`, and the literal `Path`. LogAttributes
+gets the full original object (a Lua table becomes a nested map; no cjson needed).
 
 **Fluentd:** `ingestion/fluentd.conf` — legacy environments only, edit the ERB
 CUSTOMIZE points.
@@ -300,8 +299,8 @@ SKILL.md for the exact pattern; identical here.
 | `schema/rollup_mvs.sql` | 2 MVs: generic events/min + schema-discovery paths-seen | Yes |
 | `schema/monitor_dynamic_paths.sql` | Ongoing: check dynamic-path/file counts, adjust `max_dynamic_paths` | No (queries only; not exercised at real scale yet) |
 | `ingestion/vector.yaml` | Vector pipeline template (recommended) | Yes (I4, Vector 0.64.0, reference sample) |
-| `ingestion/fluent-bit.conf` + `parsers.conf` + `severity_service.lua` | Fluent Bit pipeline template | No |
-| `ingestion/fluentd.conf` | Fluentd pipeline template (legacy) | No |
+| `ingestion/fluent-bit.conf` + `parsers.conf` + `severity_service.lua` | Fluent Bit pipeline template | Yes (I4b, Fluent Bit 5.2.1, reference sample) |
+| `ingestion/fluentd.conf` | Fluentd pipeline template (legacy) | Yes (I4b, Fluentd 1.20, reference sample) |
 | `ingestion/otel-collector.yaml` | Shelved Path A, validate-only, not offered | No |
 | `mcp/dashboard.json` | 7-tile starter dashboard (FINAL) | Yes |
 | `mcp/alerts.json` | 1 conditional error-rate alert (FINAL) | Yes — confirmed firing with real test data |

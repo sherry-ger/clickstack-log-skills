@@ -117,6 +117,7 @@ transforms:
       .http_version     = string(del(.protocol)) ?? ""
       .body_bytes_sent  = int(del(.size)) ?? 0
       .http_referer     = string(del(.referer)) ?? ""
+      if .http_referer == "-" { .http_referer = "" }   # "-" = no referer; same as Fluent Bit/Fluentd
       .http_user_agent  = string(del(.agent)) ?? ""
       .Timestamp        = del(.timestamp)    # Vector timestamp type; serialized as ISO 8601
 

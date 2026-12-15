@@ -1,8 +1,7 @@
 -- =============================================================================
 -- severity.lua — Fluent Bit Lua filter for Apache access log enrichment
 -- =============================================================================
--- UNTESTED — authored statically, not yet run against a live Fluent Bit
--- install. Verify before production use.
+-- Live-validated with fluent-bit.conf on Fluent Bit 5.2.1 (2026-12-14, I4b).
 --
 -- Derives SeverityText/SeverityNumber from HTTP status code and sets
 -- ServiceName and schema defaults not present in the combined log format.

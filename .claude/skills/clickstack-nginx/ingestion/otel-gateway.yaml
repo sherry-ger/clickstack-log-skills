@@ -65,7 +65,7 @@ receivers:
       # http.response.status_code and routes to the dead letter pipeline.
       - type: regex_parser
         on_error: send
-        regex: '^(?P<remote_addr>[^ ]*) (?P<remote_user>[^ ]*) [^ ]* \[(?P<time_local>[^\]]*)\] "(?P<request_method>[^ ]+) (?P<request_uri>[^ ]*) (?P<http_version>[^"]*)" (?P<status>[0-9]+) (?P<body_bytes_sent>[0-9]+) "(?P<http_referer>[^"]*)" "(?P<http_user_agent>[^"]*)"'
+        regex: '^(?P<remote_addr>[^ ]*) [^ ]* (?P<remote_user>[^ ]*) \[(?P<time_local>[^\]]*)\] "(?P<request_method>[^ ]+) (?P<request_uri>[^ ]*) (?P<http_version>[^"]*)" (?P<status>[0-9]+) (?P<body_bytes_sent>[0-9]+) "(?P<http_referer>[^"]*)" "(?P<http_user_agent>[^"]*)"'
         parse_to: attributes
         timestamp:
           parse_from: attributes.time_local
@@ -81,7 +81,7 @@ receivers:
       #
       # - type: regex_parser
       #   on_error: send
-      #   regex: '^(?P<remote_addr>[^ ]*) (?P<remote_user>[^ ]*) [^ ]* \[(?P<time_local>[^\]]*)\] "(?P<request_method>[^ ]+) (?P<request_uri>[^ ]*) (?P<http_version>[^"]*)" (?P<status>[0-9]+) (?P<body_bytes_sent>[0-9]+) "(?P<http_referer>[^"]*)" "(?P<http_user_agent>[^"]*)" (?P<request_time>[0-9.]+)'
+      #   regex: '^(?P<remote_addr>[^ ]*) [^ ]* (?P<remote_user>[^ ]*) \[(?P<time_local>[^\]]*)\] "(?P<request_method>[^ ]+) (?P<request_uri>[^ ]*) (?P<http_version>[^"]*)" (?P<status>[0-9]+) (?P<body_bytes_sent>[0-9]+) "(?P<http_referer>[^"]*)" "(?P<http_user_agent>[^"]*)" (?P<request_time>[0-9.]+)'
       #   parse_to: attributes
       #   timestamp:
       #     parse_from: attributes.time_local

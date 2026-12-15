@@ -138,8 +138,9 @@ transforms:
       # 7. Overflow attributes map — unused here.
       .LogAttributes = {}
 
-      # 8. Cleanup.
-      del(.message)
+      # 8. Cleanup. Do NOT del(.message): step 2 overwrote it with the parsed
+      #    payload, which the SSH dashboard tiles (Failed Logins, Top Attacking
+      #    IPs, Top Usernames) regex against. The raw line is already in .Body.
       del(.source_type)
       del(.file)
       del(.host)   # the file source's own hostname; the log line's host is in .hostname

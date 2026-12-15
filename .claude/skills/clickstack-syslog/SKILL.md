@@ -391,9 +391,10 @@ four are Path B; the OTel Collector gateway is Path C and covers both variants i
 - Tell the user to update the two path placeholders (`Parsers_File`, `script`)
 - If RFC 5424: change the `[INPUT]` Parser directive from `syslog-rfc3164` to
   `syslog-rfc5424`
-- Env vars: `CLICKHOUSE_HOST`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`,
-  `SYSLOG_LISTEN_PORT`, `SYSLOG_SERVICE_NAME`
-- For remote senders: edit the `Listen` line (default `127.0.0.1`) to a private interface IP
+- Env vars: `CLICKHOUSE_HOST`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`; optional
+  `SYSLOG_SERVICE_NAME`
+- Listener is literal (CUSTOMIZE): `Listen 127.0.0.1`, `Port 6514`. For remote senders edit
+  `Listen` to a private interface IP
 
 **Wire-protocol + Fluentd:**
 - Output `ingestion/fluentd.conf`
@@ -514,10 +515,10 @@ the Step 2 Q1 answer — see the file tables below for which is which.
 | `mcp/alerts.json` | 2 threshold alerts: error rate + SSH brute-force | Yes (D2, both confirmed firing) |
 | `ingestion/vector.yaml` | Vector pipeline, wire-protocol syslog (recommended) | Yes (I4, Vector 0.64.0) |
 | `ingestion/vector-ssh-auth.yaml` | Vector pipeline, SSH Auth file tail (separate config) | Yes (I4, Vector 0.64.0) |
-| `ingestion/fluent-bit.conf` | Fluent Bit pipeline, wire-protocol only | **No** |
+| `ingestion/fluent-bit.conf` | Fluent Bit pipeline, wire-protocol only | Yes (I4b, Fluent Bit 5.2.1; RFC 3164 + 5424) |
 | `ingestion/parsers.conf` | Fluent Bit RFC 3164/5424 parser definitions | **No** |
 | `ingestion/severity.lua` | Fluent Bit Lua enrichment filter | **No** |
-| `ingestion/fluentd.conf` | Fluentd pipeline, wire-protocol RFC 3164 only (legacy) | **No** |
+| `ingestion/fluentd.conf` | Fluentd pipeline, wire-protocol RFC 3164 only (legacy) | Yes (I4b, Fluentd 1.20) |
 
 Path B's schema, dashboard, and alerts are live-validated; its **ingestion configs are
 not** — they were authored but never run against a live sender. Treat them as needing
