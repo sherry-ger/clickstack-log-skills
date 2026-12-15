@@ -3,7 +3,7 @@
 -- =============================================================================
 -- Purpose:
 --   Extract browser family, OS, and device type from raw User-Agent strings
---   stored in the http_user_agent column (Path B tables) or Body (search).
+--   stored in the http_user_agent typed column (nginx/apache) or Body (search).
 --
 -- ClickHouse has no built-in UA parsing function. Two approaches:
 --
@@ -20,7 +20,7 @@
 
 
 -- =============================================================================
--- OPTION A — Materialized columns (add to Path B table schema)
+-- OPTION A — Materialized columns (add to the log type's table)
 -- =============================================================================
 -- Add these to CREATE TABLE or via ALTER TABLE ADD COLUMN:
 
@@ -106,7 +106,7 @@ FROM logs.nginx_access
 WHERE Timestamp >= now() - INTERVAL 24 HOUR
   AND match(http_user_agent, 'Chrome/')
 GROUP BY chrome_major
-ORDER BY toUInt32OrDefault(chrome_major, 0) DESC
+ORDER BY toUInt32OrZero(chrome_major) DESC
 LIMIT 10;
 
 -- Top bot user-agents (useful for filtering noise from dashboards):

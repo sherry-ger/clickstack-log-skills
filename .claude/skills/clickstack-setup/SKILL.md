@@ -79,8 +79,8 @@ Then restart Claude Code (or run `/mcp` to reload MCP servers) and retry
 SELECT version()
 ```
 
-Record the ClickHouse version. Confirm it is 25.3+ (required for the JSON type
-used by the json-generic skill).
+Record the ClickHouse version. Confirm it is 25.3+ (only required for json-generic's
+optional JSON-type variant; every skill's default table is plain `otel_logs`-shaped).
 
 Confirm write access:
 ```sql
@@ -131,7 +131,7 @@ OAuth 2.0 flow. Once OAuth completes, retry `clickstack_list_sources` to confirm
 SELECT version(), currentUser(), currentDatabase()
 ```
 Show the results to the user and confirm:
-- ✅ Version ≥ 25.3 (recommended; earlier versions work but JSON type is experimental)
+- ✅ Version ≥ 25.3 (recommended; needed only for the optional JSON-type variant)
 - ✅ User shown matches what was configured
 - ✅ Write test (Step 1c) passed
 

@@ -99,8 +99,8 @@ Verify by asking Claude to call `clickstack_list_sources`.
 ## Registering a data source
 
 **Works through the ClickStack MCP's `clickstack_save_source`.** Tested 2026-12-15 against this
-project's managed ClickStack service: creating a source (`syslog_otel_logs`) and full-replace
-updates of the 4 existing Path B sources were both honored. The tool's own description says
+project's managed ClickStack service: creating a source (a since-retired OTel-gateway table) and
+full-replace updates of the 4 existing sources were both honored. The tool's own description says
 managed instances reject creation and honor only `disabled` on update; that was not the case
 here. Each skill's `SKILL.md` has the exact field mapping for its tables.
 

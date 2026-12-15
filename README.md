@@ -10,21 +10,21 @@ alerts, all via MCP.
 
 | Skill | Status | Invoke with |
 |-------|--------|-------------|
-| `clickstack-nginx` | ✅ complete, live-validated — **two paths** (typed table + OTel gateway) | "set up nginx logs" |
-| `clickstack-apache` | ✅ complete, live-validated | "ingest apache logs" |
-| `clickstack-syslog` | ✅ complete, live-validated (incl. SSH Auth sub-variant) — **two paths** (typed table + OTel gateway) | "set up syslog" |
-| `clickstack-json-generic` | ✅ complete, live-validated | "ingest json logs" |
+| `clickstack-nginx` | ✅ live-validated — Vector, Fluent Bit, Fluentd, OTel gateway | "set up nginx logs" |
+| `clickstack-apache` | ✅ live-validated — Vector, Fluent Bit, Fluentd | "ingest apache logs" |
+| `clickstack-syslog` | ✅ live-validated (incl. SSH Auth) — Vector, Fluent Bit, Fluentd, OTel gateway | "set up syslog" |
+| `clickstack-json-generic` | ✅ live-validated — Vector, Fluent Bit, Fluentd | "ingest json logs" |
 
 "Live-validated" means schema, dashboard, and alerts were applied to real
 ClickHouse Cloud and verified with test data — not just authored. See
 `prompt_plan.md` for the full task-by-task history, including every bug found
 during validation and how it was fixed.
 
-Ingestion configs are validated separately. **Live-ingested as the insert-only user:** all 5
-Vector configs (Vector 0.64.0), all 4 Fluent Bit configs (5.2.1), all 4 Fluentd configs (1.20),
-and both Path C OTel gateways (otelcol-contrib 0.167.0). Fluent Bit and Fluentd have no SSH Auth
-config; use Vector or Path C for that. The Path A `otel-collector.yaml` files are shelved and
-only pass `validate`.
+Every agent config was live-ingested as the insert-only user and checked for parity: the
+same input through each agent produces identical typed columns in the same table (Phase K,
+2026-12-15; Vector 0.64.0, Fluent Bit 5.2.1, Fluentd 1.20, otelcol-contrib 0.167.0). Where agents
+differ outside the typed columns (syslog, json-generic), the skill's README lists it. Fluent Bit
+and Fluentd have no SSH Auth config; use `vector-ssh-auth.yaml` or the OTel gateway.
 
 **Data source registration (resolved 2026-12):** registering a table as a HyperDX data source
 (needed for the Search tab and bare-text search) now works through the ClickStack MCP's
@@ -70,54 +70,41 @@ not tested. Details: `.claude/skills/clickstack-setup/README.md`.
 ┌────────┴──────────────────────────────────────────────────┐
 │          Ingestion Layer                                  │
 │                                                           │
-│  Path B                              Path C               │
 │  ┌────────┐ ┌───────────┐ ┌────────┐ ┌─────────────────┐  │
 │  │ Vector │ │ Fluent Bit│ │Fluentd │ │ OTel Collector  │  │
 │  └────────┘ └───────────┘ └────────┘ │ (gateway)       │  │
 │       │           │           │      └─────────────────┘  │
-│       ▼           ▼           ▼               ▼           │
-│   logs.<type>  (typed columns)      logs.<type>_otel_logs │
-│                                     (Body + LogAttributes)│
+│       └───────────┴─────┬─────┴───────────────┘           │
+│                         ▼                                 │
+│   logs.<type>: canonical otel_logs schema                 │
+│   Body + LogAttributes + typed MATERIALIZED columns       │
 │          (user-deployed)                                  │
 └───────────────────────────────────────────────────────────┘
 ```
 
-### Ingestion paths
+### One table per log type
 
-Two live, supported paths. Both write to a **dedicated per-log-type table** — never a shared one.
+Every skill creates one table, `logs.<type>`, on ClickStack's canonical `otel_logs` schema
+(`common/schema/otel_logs_base.sql`), and **every agent writes that same table**. So there is
+one dashboard, one alert set and one HyperDX source per log type, whichever agent you run.
 
-- **Path B (dedicated typed table)** — Vector / Fluent Bit / Fluentd → hand-typed columns per
-  known field. Best query performance. Available in all four skills.
-  - *nginx, apache, syslog:* typed columns per known field, `LogAttributes Map(...)` for overflow.
-  - *json-generic:* one fixed table where `LogAttributes JSON` (ClickHouse's native
-    semi-structured type) absorbs an entire unknown schema, auto-split into typed sub-columns.
-- **Path C (dedicated OTel-shaped table)** — one OTel Collector gateway, one pipeline per log
-  type, each ending in its own `clickhouse` exporter pointed at that type's own
-  `<type>_otel_logs` table. Parsed fields live in `LogAttributes Map(...)`, not typed columns —
-  a hard constraint of the exporter's fixed `INSERT` column list, not a design choice. Pick it
-  when you want to standardize on OTel Collector as the ingestion agent across log types.
-  **Live-validated for `clickstack-nginx` and `clickstack-syslog` today**; apache and
-  json-generic repeat the same pattern in a future phase.
-  - Parity varies by log type and is documented per skill: nginx's Path C drops 2 of 20
-    tiles and substitutes one alert (no latency data in that pipeline), while syslog's
-    reaches full 16-tile, both-alert parity. Syslog also proves the multi-pipeline shape —
-    one collector running a `syslog` TCP receiver and a `file_log` tail into one table.
+- **Parsed fields** go into `LogAttributes` under OTel semantic-convention keys
+  (`http.response.status_code`, `client.address`, ...). json-generic flattens nested JSON
+  into dot keys (`user.geo.cc`).
+- **Hot fields** become typed `MATERIALIZED` columns computed from those keys (`status
+  UInt16`, `request_time Float32`, `client_ip IPv6`, `ssh_auth_result`, ...). Dashboards,
+  alerts and numeric filters (`status:>=500`) use them. Agents never write them.
+- **Rollups:** HyperDX autocomplete rollups on every table; per-log-type analytical rollups;
+  and an `<table>_ip_hourly` rollup (RunReveal's design) for IP/CIDR hunting on every table
+  with a client IP.
+- **Why this shape:** the OTel `clickhouse` exporter can only write `otel_logs` columns, and
+  HyperDX's attribute features (facets, autocomplete, row panel) are built for them. Using
+  it everywhere removed the old split between a typed table for Vector/Fluent Bit/Fluentd and
+  a separate `<type>_otel_logs` table for the OTel gateway.
+- **Not offered:** shipping everything to ClickStack's shared `otel_logs` table via the
+  managed OTLP endpoint. It works, but mixes every log type in one table.
 
-**Path A (OTel-native, shared `otel_logs` table) was researched and shelved — not offered.**
-Writing every log type through ClickStack's managed OTLP endpoint into the one shared `otel_logs`
-table is feasible and officially supported, but was rejected: everything from every log type
-lands in a single table, which is a known bad outcome to manage. The research is preserved in
-`otel-native-migration-feasibility.md` and the decision in `spec.md` §2; each skill keeps its
-Path A `ingestion/otel-collector.yaml` for institutional memory only. No skill presents it as an
-option. These configs pass `otelcol-contrib validate` on 0.167.0 but have never sent live data. Note Path C does *not* inherit Path A's cross-log-type search or trace-correlation
-benefit — it has the same `Body`+`LogAttributes` shape, just per-log-type tables.
-
-Every skill's core columns (`Timestamp`, `TraceId`, `SpanId`, `SeverityText`,
-`SeverityNumber`, `ServiceName`, `Body`, `LogAttributes`) are identical in name,
-type, and default across the whole project — see `common/COMMON.md` §6 — so
-cross-log-type correlation (join on `TraceId`, filter by `ServiceName`,
-time-align on `Timestamp`) works the same way regardless of which skill's
-table you're querying.
+Conventions (columns, indexes, codecs, MV rules, severity mapping): `common/COMMON.md`.
 
 ## Using these skills in Claude Code
 
@@ -179,17 +166,17 @@ itself via the connected MCP servers.
 # (in Claude Code): "set up clickstack"
 
 # 2. Run any log skill — it interviews you, then builds everything
-#    (nginx and syslog ask which ingestion path you want first — B, C, or both)
+#    (each asks which agent you run; they all write the same table)
 # (in Claude Code): "set up nginx logs"
 # (in Claude Code): "ingest apache logs"
 # (in Claude Code): "set up syslog"
 # (in Claude Code): "ingest json logs"
 
 # 3. Deploy the generated ingestion config on your log-producing host
-#    Path B (Vector >= 0.57; credentials via a secrets file, see the skill README):
+#    Vector >= 0.57 (credentials via a secrets file, see the skill README):
 python3 common/scripts/write_vector_secrets.py --out clickstack-secrets.json
 vector --config .claude/skills/clickstack-nginx/ingestion/vector.yaml
-#    Path C (nginx and syslog today):
+#    or the OTel Collector gateway (nginx and syslog):
 otelcol-contrib --config .claude/skills/clickstack-nginx/ingestion/otel-gateway.yaml
 otelcol-contrib --config .claude/skills/clickstack-syslog/ingestion/otel-gateway.yaml
 
@@ -211,7 +198,9 @@ dashboard, and ingestion details.
 ├── README.md                # This file
 ├── common/
 │   ├── COMMON.md             # Cross-skill conventions: schema, severity mapping,
-│   │                         #   codecs, indexes, JSON type policy, MV registration
+│   │                         #   codecs, indexes, JSON type policy, MV rules
+│   ├── schema/               # otel_logs_base.sql — the canonical table
+│   ├── scripts/              # ingest user, Vector secrets, MV DEFINER lint
 │   ├── enrichment/           # GeoIP / user-agent enrichment SQL, shared across skills
 │   └── templates/            # Jinja2 templates for common MV/ingestion patterns
 ├── sample_logs/              # Real-world test data for each log type
@@ -229,17 +218,15 @@ Bit/Fluentd/OTel Collector configs), `mcp/` (dashboard + alert definitions),
 `test/` (sample data + validation queries), `SKILL.md` (the assistant-facing
 runbook), `README.md` (the human-facing reference).
 
-In `clickstack-nginx` and `clickstack-syslog`, files carrying both paths are distinguished
-by an `otel_gateway_` prefix — `schema/otel_gateway_table.sql`,
-`schema/otel_gateway_rollup_mvs.sql`, `ingestion/otel-gateway.yaml`,
-`mcp/otel_gateway_dashboard.json`, `mcp/otel_gateway_alerts.json` are Path C; the
-unprefixed equivalents are Path B. The similarly-named `ingestion/otel-collector.yaml` is
-the **shelved Path A** config, not Path C.
+`schema/custom_table.sql` is an `ALTER TABLE` adding the skill's typed MATERIALIZED columns
+to the base table; `schema/rollup_mvs.sql` holds its rollups. `ingestion/otel-gateway.yaml`
+(nginx, syslog) is the OTel Collector config; it writes the same table as the other agents.
 
 ## Contributing a new log type
 
-1. Read `common/COMMON.md` first — schema conventions, severity mapping,
-   codec/index rules, and the JSON-vs-Map type policy apply to every skill.
+1. Read `common/COMMON.md` first — the canonical table, typed-column pattern, severity
+   mapping, index rules and the MV `DEFINER` rule apply to every skill. Run
+   `python3 common/scripts/lint_mv_definer.py` before applying SQL.
 2. Copy an existing skill's directory structure as a starting point — nginx
    for a fixed-schema HTTP-like log, json-generic for an unknown-schema log.
 3. Author the schema and all artifacts first (matching the "Phase A" pattern

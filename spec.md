@@ -51,11 +51,12 @@ Build a library of **real Claude Code skills** (each a directory under `.claude/
 ┌────────┴──────────────────────────────────┐
 │          Ingestion Layer                  │
 │                                           │
-│  ┌────────┐  ┌───────────┐  ┌──────────┐  │
-│  │ Vector │  │ Fluent Bit│  │ Fluentd  │  │
-│  └────────┘  └───────────┘  └──────────┘  │
-│          (user-deployed)                  │
-└───────────────────────────────────────────┘
+│  ┌────────┐ ┌───────────┐ ┌─────────┐ ┌──────────────┐ │
+│  │ Vector │ │ Fluent Bit│ │ Fluentd │ │ OTel gateway │ │
+│  └────────┘ └───────────┘ └─────────┘ └──────────────┘ │
+│     all write logs.<type> (canonical otel_logs shape)  │
+│                    (user-deployed)                     │
+└────────────────────────────────────────────────────────┘
 ```
 
 ## MCP Server Details
@@ -158,220 +159,100 @@ don't assume this is permanent.
 
 **Webhooks: an unbuilt feature** 
 
-**Impact:** without automated source registration, every `clickstack-*` skill run ends with
-a manual, easy-to-forget UI step before HyperDX Search actually shows anything.
+**Resolved 2026-12-15:** the ClickStack MCP's `clickstack_save_source` creates and updates
+sources, so every skill registers its table itself. The REST `sources` endpoint was not
+needed and was not re-tested.
 
 
 ## Schema Design Principles
 
 ### 1. Always store the original log line, always full-text searchable
 
-**Non-negotiable for every skill:** every schema has a `Body` column (`String CODEC(ZSTD(1))`)
-containing the raw, unparsed log line, verbatim, before any parsing. It is never dropped, never
-truncated, and never replaced by a parsed/normalized field — even log types that also carry a
-separate parsed `message` column (e.g. syslog) keep `Body` as the full original line. This column
+**Non-negotiable for every skill:** every schema has a `Body` column (`String CODEC(ZSTD(3))`)
+containing the original log line. It is never dropped, never truncated, and never replaced by a
+parsed field. One documented exception: for wire syslog, Vector, Fluent Bit and Fluentd write
+`host app[pid]: message` (the line without `<PRI>` and timestamp), while the OTel `syslog`
+receiver keeps the raw line; the parsed fields are identical either way. This column
 always gets a full-text search index matching the ClickStack `otel_logs` convention:
 ```sql
 INDEX idx_lower_body lower(Body) TYPE text(tokenizer = 'splitByNonAlpha')
 ```
 This is a hard requirement, not a default that individual skills can opt out of.
 
-### 2. Three ingestion paths per log type
+### 2. One table per log type, every agent writes it (Phase K, 2026-12-15)
 
-**Path A — OTel-native (shared table):** Logs flow through OTel Collector → ClickStack's managed OTLP endpoint → the standard, shared `otel_logs` table. Raw line in `Body`, parsed fields in `LogAttributes` map. **Researched 2026-07-08, shelved 2026-07-15 — not pursued.** Feasible and officially supported (see `otel-native-migration-feasibility.md`), but rejected because every log type would land in one shared table — ruled out on the project owner's past experience that this becomes hard to manage. Documented here for institutional memory only; not offered as a skill option.
+Each log type has exactly one table, `logs.<type>`, on ClickStack's canonical `otel_logs`
+schema (`common/schema/otel_logs_base.sql`). Vector, Fluent Bit, Fluentd and (for nginx and
+syslog) an OTel Collector gateway all write that table. Parsed fields go into `LogAttributes`
+under OTel semantic-convention keys; hot fields become typed `MATERIALIZED` columns derived
+from those keys. One dashboard, one alert set and one HyperDX source per log type, whatever
+agent the user runs. Full conventions: `common/COMMON.md`.
 
-**Path B — Custom direct-to-ClickHouse:** Logs flow through Vector/Fluent Bit/Fluentd → dedicated table (e.g., `logs.nginx_access`). Raw line in `Body`, parsed fields as dedicated typed columns. Better query performance and compression, but no automatic OTel trace correlation. Live and validated for all four current skills.
+**Why:** the OTel `clickhouse` exporter's `INSERT` uses a fixed column list (the 15
+`otel_logs` columns; confirmed 2026-07-15 against `exporter/clickhouseexporter`), so it can
+only write an `otel_logs`-shaped table. Before Phase K the project kept two shapes per log
+type — a hand-typed table for Vector/Fluent Bit/Fluentd ("Path B") and a separate
+`<type>_otel_logs` table for the gateway ("Path C") — which doubled the tables, dashboards and
+alerts and split the data by agent. Putting everything on the canonical shape removes the
+split, and MATERIALIZED columns give back the typed-column query speed (HyperDX compiles
+`LogAttributes.k:x` to a string comparison, so numeric filters need them). HyperDX facets,
+attribute autocomplete and the row panel work natively on this shape.
 
-**Path C — OTel Collector gateway, per-log-type dedicated table:** A single OTel Collector (one pipeline per log type) → each log type's *own* OTel-shaped table (e.g., `logs.nginx_otel_logs`, `logs.apache_otel_logs`, ...) via a separate `clickhouse` exporter instance per pipeline — never the shared `otel_logs`. **Hard constraint, confirmed 2026-07-15 against the exporter's own README/source (`opentelemetry-collector-contrib/exporter/clickhouseexporter`):** the exporter's `INSERT` statement uses a fixed column list — `Timestamp`, `TraceId`, `SpanId`, `TraceFlags`, `SeverityText`, `SeverityNumber`, `ServiceName`, `Body`, `ResourceSchemaUrl`, `ResourceAttributes` (Map), `ScopeSchemaUrl`, `ScopeName`, `ScopeVersion`, `ScopeAttributes` (Map), `LogAttributes` (Map). `logs_table_name` only renames the *table*; the *columns* must match this list exactly (`create_schema: false` lets you own indexes/TTL/partitioning, not the column set). So Path C tables have the same `Body`+`LogAttributes`-map shape as `otel_logs` — parsed fields are **not** typed columns — but each log type gets its own table, not a shared one. Motivation is standardizing on OTel Collector as the ingestion agent across log types, not chasing `otel_logs`'s cross-log-type search/trace-correlation benefit (Path C does not get that either). **Live and validated for `clickstack-nginx` and `clickstack-syslog` as of 2026-07-30; apache/json-generic deferred to a future phase.** See "Path C (OTel Collector Gateway) Adoption Plan" below.
+**Rejected: the shared `otel_logs` table** via ClickStack's managed OTLP endpoint ("Path A").
+Researched 2026-07-08, shelved 2026-07-15: it works, but every log type lands in one table,
+which the project owner has seen become hard to manage. Not offered.
 
-### 3. Schema conventions (aligned with ClickStack `otel_logs`)
+### 3. Schema conventions (ClickStack `otel_logs`, verbatim)
 
-| Column | Type | Purpose |
-|--------|------|---------|
-| `Timestamp` | `DateTime64(9) CODEC(Delta(8), ZSTD(1))` | Event time. Primary sort dimension. |
-| `ServiceName` | `LowCardinality(String) CODEC(ZSTD(1))` | Service identifier. Used by HyperDX for grouping. |
-| `SeverityText` | `LowCardinality(String) CODEC(ZSTD(1))` | Log level (INFO, WARN, ERROR). Mapped from log-type-specific signals. |
-| `Body` | `String CODEC(ZSTD(1))` | Raw original log line. Full-text indexed. |
-| `LogAttributes` | `Map(LowCardinality(String), String) CODEC(ZSTD(1))` | Overflow/dynamic attributes (optional in Path B). |
-| `<parsed_fields>` | Native types (`UInt16`, `IPv4`, `Float32`, etc.) | Log-type-specific parsed fields as dedicated columns (Path B). |
-
-**Table settings** — verified verbatim against ClickStack's own `otel_logs` `CREATE TABLE`
-(https://clickhouse.com/docs/use-cases/observability/clickstack/ingesting-data/schemas, fetched
-2026-07-08):
-- `ENGINE = MergeTree`
-- `PARTITION BY toDate(Timestamp)`
-- `ORDER BY (toStartOfFiveMinutes(Timestamp), ServiceName, <log-type-specific-key>, negate(toUnixTimestamp64Nano(Timestamp)))` —
-  the `<log-type-specific-key>` (e.g. `status`, `hostname`) is an intentional, documented extension
-  beyond `otel_logs`' own `ORDER BY` (which has no such key, being a generic cross-log-type table);
-  see `common/COMMON.md` §3 for the rationale.
-  **Trailing component correction (2026-07-09):** the trailing column is `negate(toUnixTimestamp64Nano(Timestamp))`,
-  not plain `Timestamp`. Ascending sort on a negated value is mathematically identical to descending
-  sort on the original — this physically stores rows most-recent-first within any single
-  `(bucket, ServiceName, <key>)` group, without needing ClickHouse's `Timestamp DESC` syntax (which
-  requires enabling `allow_experimental_reverse_key`, confirmed live as disabled by default and
-  flagged experimental by ClickHouse itself). `toUnixTimestamp64Nano` costs nothing extra vs.
-  `Milli`/plain-seconds variants (all return `Int64`, same 8 bytes) and never discards precision —
-  matches the column's own `DateTime64(9)` declaration. Does not help general "last N minutes across
-  everything" queries (`Timestamp` isn't a sort-key prefix either way); only benefits queries pinned
-  to one exact group wanting recency within it. See `prompt_plan.md` D5 for the full investigation,
-  including the `ALTER TABLE`-side restrictions this specific migration hit on already-existing tables.
-- `TTL toDateTime(Timestamp) + INTERVAL 30 DAY` (configurable)
-- `SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1, enable_block_number_column = 1, enable_block_offset_column = 1`
-  — the last two are required for HyperDX's live-tail cursor to paginate stably across merges; every
-  Path B table must set them, not just `otel_logs`.
+Columns, codecs, alias columns, text indexes, `ORDER BY (toStartOfFiveMinutes(Timestamp),
+ServiceName, Timestamp)`, `PARTITION BY toDate(Timestamp)`, 30-day TTL and settings
+(`ttl_only_drop_parts`, `enable_block_number_column`, `enable_block_offset_column`) are
+copied from https://clickhouse.com/docs/clickstack/ingesting-data/schemas (checked
+2026-12-15). The only per-table parameters are the name and the TTL. Additions:
+- `idx_timestamp` minmax index (§5).
+- Per-skill typed columns, added with `ALTER TABLE ... ADD COLUMN ... MATERIALIZED` in
+  `schema/custom_table.sql` (always `*OrZero`/`*OrDefault` casts). Agents never write them.
 
 ### 4. Materialized views
 
-**Metadata rollups (for HyperDX autocomplete):**
-- `{table}_kv_rollup_15m` — key/value frequencies in 15-minute buckets
-- `{table}_key_rollup_15m` — aggregated key-level counts
+Every MV is created with `DEFINER = clickstack_mv_definer SQL SECURITY DEFINER`; without it
+the insert-only agent user's inserts fail half-way (base rows written, MV push rejected).
+`common/scripts/lint_mv_definer.py` checks the repo.
 
-Project convention, not mandated by ClickStack docs — `SummingMergeTree(count)` is fine here.
-
-**Analytical rollups (per log type)** — error rate per minute, request rate by status code per
-minute (HTTP logs), latency percentiles per endpoint (HTTP logs), top-N aggregations. These
-follow ClickStack's own MV **registration convention** (Beta feature, verified verbatim against
-https://clickhouse.com/blog/whats-new-in-clickstack-december-2025: register a materialized view
-against a HyperDX source and it auto-detects + query-accelerates through it):
-- Bucket column always named `Timestamp` (not `time_bucket`).
-- Plain row counts: column named exactly `count`, type `SimpleAggregateFunction(sum, UInt64)`.
-- Aggregates over another column: `<fn>__<column>` (e.g. `quantile_0_95__request_time`), type
-  `AggregateFunction(<fn>, <type>)`, populated with the `-State` combinator.
-- `ENGINE = AggregatingMergeTree`; reads re-apply the aggregate (`sum()`, `quantileMerge()`)
-  instead of relying on `FINAL`.
-- Full rules and the two-counts-in-one-row exception (e.g. total + errors) in `common/COMMON.md` §9.
-- Registration itself is a HyperDX UI step — no MCP/REST tool exists for it (Known Gaps §1/§8).
+- **Metadata rollups** (every table): `{table}_kv_rollup_15m`, `{table}_key_rollup_15m` —
+  HyperDX attribute autocomplete; each source points `metadataMaterializedViews` at the kv
+  rollup.
+- **IP-hunting rollup** (every table with a client IP): `{table}_ip_hourly`, RunReveal's
+  design — `AggregatingMergeTree` ordered by `(client_ip, Timestamp, ServiceName)`, hourly
+  counts, 90-day TTL. No projection and no skip index on `client_ip`.
+- **Analytical rollups** (per log type): error rate, request rate, latency percentiles,
+  top-N. They follow ClickStack's MV registration convention (Beta, Dec 2025): bucket column
+  `Timestamp`, row count `count SimpleAggregateFunction(sum, UInt64)`, other aggregates
+  `<fn>__<column>`, `AggregatingMergeTree`, re-aggregate on read instead of `FINAL`. Details in
+  `common/COMMON.md` §9.
 
 ### 5. Indexes
 
-Verified against ClickStack's own `otel_logs` schema (same source as §3), with corrections from a
-2026-07-09 coworker schema review (each verified live against ClickHouse Cloud 26.2.1 before
-applying — see `prompt_plan.md` D5 for the full investigation):
+- From `otel_logs` (base schema): text indexes on `TraceId`, session id, the keys and
+  key=value items of all three attribute maps, and `lower(Body)` (`splitByNonAlpha`).
+- **`idx_timestamp Timestamp TYPE minmax GRANULARITY 1`** (base schema, not in ClickStack's
+  DDL): a raw `Timestamp` filter doesn't prune through the `toStartOfFiveMinutes` sort key
+  on ClickHouse 26.8. HyperDX adds the bucket filter itself; raw-SQL tiles, alerts and
+  detections don't. Measured on 20M rows: 4/2442 vs 2442/2442 granules for a 1-hour filter.
+- Per skill, on typed columns: `text(...)` on free text, `bloom_filter(0.01) GRANULARITY 1` on
+  high-cardinality lookups, bounded `set(N) GRANULARITY 1` on low-cardinality equality,
+  `minmax GRANULARITY 1` on numeric ranges.
+- No `GRANULARITY` on `text(...)` indexes (they index rows, not granules; confirmed live).
+  Always an explicit `bloom_filter(0.01)`; never `set(0)`.
 
-- Full-text on `Body`: `TYPE text(tokenizer = 'splitByNonAlpha')` — required on every table.
-- `mapKeys(LogAttributes)` and a `LogAttributeItems` (key=value) array, both
-  `TYPE text(tokenizer = 'array')` — required on every table; `LogAttributeItems` is a
-  zero-storage `ALIAS` column added alongside `LogAttributes`.
-- `TraceId`, `TYPE text(tokenizer = 'array')` — on tables that carry a `TraceId` column (optional
-  per log type; no cost when empty).
-- **`GRANULARITY` is omitted on all `TYPE text(...)` indexes above** (was `GRANULARITY 1` in an
-  earlier draft). Confirmed live: text indexes map terms to row IDs, not granules, so a supplied
-  value is a no-op — ClickHouse stores a sentinel (`100000000`, visible via
-  `system.data_skipping_indices`) when omitted, confirming it's genuinely not applicable. Does
-  **not** apply to the index types below, which remain real granule-based structures.
-- Bloom filters on high-cardinality point-lookup columns: `TYPE bloom_filter(0.01) GRANULARITY 1`
-  — the `(0.01)` (1% false-positive rate) must be explicit; do not rely on `bloom_filter`'s
-  unstated default, which is documented inconsistently as `0.025` or `0.01` across ClickHouse
-  versions. `GRANULARITY` stays required here (bloom filters are genuinely granule-based).
-- Set indexes on low-cardinality columns: `TYPE set(N)`, with **`N` an explicit bound matching the
-  real max distinct values**, not `set(0)` (unlimited — ClickHouse's own docs flag this as "use
-  carefully, can be large"). E.g. `status` → `set(64)`, `country_code` → `set(256)` (ISO 3166-1 has
-  249 assigned codes), a syslog-style `severity_code` (0-7) → `set(8)` (exact). For columns whose
-  cardinality is genuinely unbounded/unknown (e.g. `hostname` across an unknown-size fleet), pick a
-  reasonable default (e.g. `set(200)`) and document it as adjustable; past "a few hundred distinct
-  values," switch to `bloom_filter` instead per ClickHouse's own guidance. `GRANULARITY` stays
-  required here (set indexes are granule-based).
-- MinMax on numeric range columns (duration, latency): `TYPE minmax GRANULARITY 1`
+### 6. Common names across log types
 
-### 6. Common schema across log types — name for sharing, not per-skill isolation
-
-Every new field name — in a Path B typed column, a Path A materialized column, or a
-rollup MV metric — must be chosen as if another log-type skill might need the exact
-same concept, because several already do (`http_user_agent`, `request_uri`,
-`status`, `SeverityText` all repeat across nginx/apache today, and syslog's
-`hostname`/`appname` will repeat once a second syslog-shaped source exists). Two
-concrete rules, not just a vibe:
-
-- **Never prefix a field with the skill/log-type name** (`nginx_status`,
-  `apache_status`) when the field represents a standard concept another log type
-  also has. Use the shared name instead (`status`), scoped implicitly by which table
-  or `ServiceName` the row belongs to.
-- **On Path A specifically, use the OTel semantic convention name verbatim** as the
-  materialized column name (`http_status_code`, not `nginx_status`) — see
-  `common/COMMON.md` §13. This is what makes materialized columns on the shared
-  `otel_logs` table actually shared: one column serves every log type that populates
-  that OTel key, instead of each skill quietly re-deriving its own copy. This was
-  violated in the first draft of `clickstack-nginx/schema/otel_materialized_cols.sql`
-  (used `nginx_status` etc.) and fixed 2026-07-08 — see
-  `otel-native-migration-feasibility.md` for the full analysis of Path A adoption.
-
-This doesn't mean Path B tables should be merged or that every skill must ship
-Path A support — it means that when two skills *do* independently need the same
-concept, they should already agree on what to call it, so a future common-schema
-effort (Path A adoption, or anything else) isn't blocked re-litigating names.
-
-## Path C (OTel Collector Gateway) Adoption Plan
-
-All three ingestion paths (§2) are **permanent, coexisting options** for every
-skill — Path B (dedicated typed table via Vector/Fluent Bit/Fluentd) and Path C
-(dedicated OTel-shaped table via an OTel Collector gateway) are both real,
-supported choices; Path A is documented but deliberately not pursued (§2). Path C
-replaces the earlier Path-A-based plan in this section after the OTLP-endpoint/
-shared-table approach was rejected 2026-07-15 (everything landing in one table was
-a known bad outcome from past experience) — see `otel-native-migration-feasibility.md`
-for the original Path A research, kept for history, not superseded in place.
-
-- **Pilot: nginx → `logs.nginx_otel_logs` — ✅ COMPLETE, live-validated 2026-07-30.**
-  Chosen as the reference implementation for the same reason nginx was Path B's pilot
-  — see `prompt_plan.md` Phase F for the task breakdown and every bug found during
-  validation. All six artifacts done: table (F1), gateway config (F2), 3 map-based
-  rollup MVs (F3), 18-tile "Nginx Overview (OTel Gateway)" dashboard (F4), 2
-  live-fire-validated alerts (F5), and skill/docs exposure so users can pick
-  Path B / Path C / both (F6). Two structural parity gaps, documented rather than
-  faked: **no latency** anywhere on Path C (no rollup, tile, or alert — neither the
-  gateway regex nor nginx's combined format captures a request-time field; a
-  4xx-spike alert substitutes for Path B's P95 alert) and **no Top Countries tile**
-  (GeoIP is a commented-out `geoip` processor writing different key names than
-  Vector's).
-- **Second: syslog → `logs.syslog_otel_logs` — ✅ COMPLETE, live-validated 2026-07-30.**
-  See `prompt_plan.md` Phase H. All six artifacts done: table (H1), gateway config (H2),
-  4 map-based rollup MVs (H3), 16-tile "Syslog Overview (OTel Gateway)" dashboard (H4),
-  2 live-fire-validated alerts (H5), and skill/docs exposure (H6). **Full 16-tile and
-  both-alert parity with Path B — no omissions, no substitutions**, better than nginx's.
-  Its Path C costs are narrower: no typed columns (hence no `ORDER BY` locality on
-  `hostname`/`appname`), and the HyperDX Search "Service Name" facet must map to
-  `ServiceName` (the pipeline label) rather than Path B's `appname` (the emitting
-  program), since `appname` isn't a column.
-  - **Extends the Path C design to multi-receiver log types.** nginx was one `filelog`
-    receiver; syslog needs a `syslog` TCP listener *and* a `file_log` tail of
-    `/var/log/auth.log` (no `<PRI>`, so the syslog receiver rejects it), both landing in
-    one table separated by `ServiceName`. "One gateway, one pipeline per log type"
-    generalizes to "one gateway, N pipelines per log type" without changing the model.
-  - **Two operational traps found live, applicable to every future Path C table:**
-    replaying logs older than the table's TTL inserts them and ClickHouse drops the whole
-    part immediately with *every* layer reporting success (raise the TTL before
-    backfilling); and RFC 3164's timezone-less timestamps are read as UTC by the `syslog`
-    receiver but as local by `file_log`, silently skewing pipelines on a non-UTC host.
-- **Apache and json-generic Path C work: deferred to a future phase, intentionally not
-  started.** Each repeats the proven pattern — its own `<type>_otel_logs` table with the
-  same fixed 15 columns, its own map-based rollup MVs, dashboard, and alerts, and one
-  additional pipeline on the same collector. Both remain fully live on Path B, which
-  neither Phase F nor Phase H touched.
-- **One OTel Collector, one pipeline per log type.** Each pipeline: `filelog`
-  receiver (or another OTel receiver) → parsing (regex/OTTL, reusing the logic
-  already authored in each skill's existing `otel-collector.yaml`) → `resource`
-  processor sets `ServiceName` → a dedicated `clickhouse` exporter instance with
-  `create_schema: false` and `logs_table_name` pointed at that log type's own
-  table. No routing connector fans logs into a shared destination — the whole
-  point is that nginx's pipeline never touches apache's table or vice versa.
-- **Definition of done (per skill):** full parity with that skill's existing Path B
-  setup — ingestion live into `<type>_otel_logs`, indexes (owned via
-  `create_schema: false`, following this project's D5 conventions — no
-  `GRANULARITY` on `text()` indexes, explicit `bloom_filter(0.01)`, bounded
-  `set(N)`), rollup MVs (map-based, since Path C has no typed columns — same
-  querying pattern as json-generic's `LogAttributes` access), a dashboard, and
-  alerts, all **live-validated against ClickHouse Cloud** (real data in, alerts
-  fire) — not just "data is queryable."
-- **Known, accepted tradeoff:** Path C tables use the exporter's fixed
-  `Body`/`LogAttributes`-map shape, not typed columns — no `remote_addr IPv4`,
-  `status UInt16`, etc. the way Path B's `logs.nginx_access` has. This is a hard
-  constraint of the `clickhouse` exporter itself (§2), not a design choice this
-  project can tune away. Anyone needing typed-column query performance should use
-  Path B; Path C's value is standardizing the ingestion agent, not schema fidelity.
-- **Coexistence, not replacement:** Path C artifacts (table, rollup MVs, dashboard,
-  alerts) get distinct names/IDs alongside Path B's — nothing already live on
-  Path B is modified or removed. A skill run should let the user choose Path B,
-  Path C, or both.
+Every attribute key and typed column is named as if another skill will need the same
+concept, because several already do:
+- `LogAttributes` keys use the OTel semantic-convention name where one exists
+  (`http.response.status_code`, `client.address`, `url.path`); see `common/COMMON.md` §13.
+- Typed columns use the shared plain name (`status`, `client_ip`, `request_uri`), never a
+  skill prefix (`nginx_status`).
 
 ## Ingestion Tool Matrix
 
@@ -379,7 +260,10 @@ for the original Path A research, kept for history, not superseded in place.
 |------|--------------------------|---------|----------|
 | **Vector** | Native ClickHouse sink (HTTPS, `json_each_row`). Disk buffering. | VRL: `parse_nginx_log`, `parse_apache_log`, `parse_syslog`, regex, grok | Primary recommended. Best parsing + native sink. |
 | **Fluent Bit** | HTTP output plugin (`JSONEachRow` in URI). No native CH sink. | Built-in parsers (regex, json), Lua filters | Lightweight. Best for K8s DaemonSets. |
-| **Fluentd** | `fluent-plugin-clickhouse` (community) or HTTP output | Ruby plugins, regex, built-in parsers | Legacy environments. Largest plugin ecosystem. |
+| **Fluentd** | HTTP output (`JSONEachRow`) | Ruby plugins, regex, built-in parsers | Legacy environments. Largest plugin ecosystem. |
+| **OTel Collector** | `clickhouse` exporter, `create_schema: false`, `logs_table_name: <type>` | `filelog`/`syslog` receivers, regex + OTTL | Standardizing on OTel. Gateway configs for nginx and syslog. |
+
+All four write the same `logs.<type>` table (Schema Design Principles §2).
 
 **ClickHouse Cloud-specific config:**
 - Endpoint: `https://<service>.clickhouse.cloud:8443`
@@ -401,6 +285,8 @@ clickstack_log_skills/
 │
 ├── common/                          # Shared resources — NOT a skill
 │   ├── COMMON.md                    # Schema conventions reference
+│   ├── schema/otel_logs_base.sql    # The canonical table every skill creates
+│   ├── scripts/                     # ingest user, Vector secrets, MV DEFINER lint
 │   ├── templates/
 │   │   ├── metadata_rollup_mvs.sql.j2
 │   │   ├── base_vector_sink.yaml.j2
@@ -418,15 +304,15 @@ clickstack_log_skills/
     │   ├── SKILL.md
     │   ├── README.md
     │   ├── schema/
-    │   │   ├── custom_table.sql
-    │   │   ├── otel_materialized_cols.sql
-    │   │   └── rollup_mvs.sql
+    │   │   ├── custom_table.sql     # ALTER: typed MATERIALIZED columns + skip indexes
+    │   │   └── rollup_mvs.sql       # metadata, analytical and ip_hourly rollups
     │   ├── ingestion/
     │   │   ├── vector.yaml
     │   │   ├── fluent-bit.conf
     │   │   ├── parsers.conf
+    │   │   ├── severity.lua
     │   │   ├── fluentd.conf
-    │   │   └── otel-collector.yaml
+    │   │   └── otel-gateway.yaml    # nginx and syslog only
     │   ├── mcp/
     │   │   ├── dashboard.json
     │   │   └── alerts.json
@@ -483,7 +369,7 @@ SSH auth log lines are standard syslog messages emitted by `sshd`. They land in 
 | Tile | Type | Query intent |
 |------|------|-------------|
 | Failed Logins / min | timeseries | count where `Body` matches `Invalid user` or `Failed password`, by minute |
-| Top Attacking IPs | table | top 20 `remote_addr`-equivalent IPs extracted from Body, by failed-login count |
+| Top Attacking IPs | table | top 20 `client_ip` by failed-login count |
 | Auth Success vs Failure | timeseries | stacked: `Accepted` vs `Failed password` + `Invalid user` patterns |
 | New / Unknown Users | table | distinct usernames from `Invalid user` lines |
 | Auth by User | table | successful logins grouped by username, last 24h |
@@ -491,13 +377,13 @@ SSH auth log lines are standard syslog messages emitted by `sshd`. They land in 
 **Alert added to syslog skill:**
 - Brute-force spike: failed SSH auth count > 50 in any 5-minute window (via `clickstack_save_alert`)
 
-**Parsing approach:** Vector `parse_syslog!` extracts the full message into `Body`; SSH-specific fields (attacker IP, username, auth result) are extracted at query time via `extract` / `regexpExtract` in ClickHouse SQL. No extra schema columns needed — `Body` full-text index covers keyword search (`Invalid user`, `Accepted publickey`, etc.).
+**Parsing approach:** the agent parses the syslog line into `LogAttributes` (`hostname`, `appname`, `message`, ...). SSH fields are typed MATERIALIZED columns derived from `LogAttributes['message']` (`clickstack-syslog/schema/custom_table.sql`): `ssh_auth_result` (`failure`/`success`/`invalid_user`, including rsyslog's `message repeated N times: [ ... ]` form), `ssh_user`, and `client_ip IPv6` (feeds `syslog_ip_hourly`). Tiles, alerts and detections read those columns; no per-query regexes.
 
 **Test data:** `sample_logs/SSH.log` — real SSH brute-force attempt data, BSD syslog format.
 
 ## Known Gaps and Constraints
 
-1. **Data source registration:** The MCP exposes `clickstack_list_sources` / `clickstack_describe_source` (read-only) but no `clickstack_create_source`. **Status as of 2026-07-08 (see `setup/data_source_registration.md` for the full investigation): the documented `POST /api/v2/sources` endpoint does not work against this managed ClickStack service — every attempt 404s**, and the real ClickHouse Cloud OpenAPI spec (downloaded and parsed directly) currently shows the managed-service equivalent as `GET`-only. This is being treated as a **likely bug or rollout gap, not a confirmed permanent limitation** — `https://clickhouse.com/docs/clickstack/api-reference` is ClickHouse's own official documentation and reads as though it should apply here. **Current workaround: manual registration via the HyperDX UI** (Team Settings → Sources → Add Source). Revisit the REST API path later rather than re-attempting the full investigation from scratch — see the data source registration doc for where to pick it back up. Skills should detect current state via `clickstack_list_sources` and default to manual instructions today.
+1. **Data source registration: resolved 2026-12-15.** `clickstack_save_source` (ClickStack MCP) creates and updates sources; each skill registers its own table. History: the REST `POST /api/v2/sources` returned 404 and the Cloud OpenAPI spec had `GET` only (2026-07).
 
 2. **Managed ClickStack MCP:** Now available. Endpoint: `https://mcp.clickhouse.cloud/clickstack`. Auth: OAuth 2.0 with `x-service-id` header. Connect via `claude mcp add clickstack --transport http https://mcp.clickhouse.cloud/clickstack --header "x-service-id: <ID>"` then complete OAuth via `/mcp` in Claude Code. See https://clickhouse.com/blog/announcing-managed-clickstack-mcp-server. Skills still degrade gracefully if not connected.
 
@@ -507,7 +393,7 @@ SSH auth log lines are standard syslog messages emitted by `sshd`. They land in 
 
 5. **Ingestion tool deployment is manual:** The skill generates configs but cannot deploy Vector/Fluent Bit/Fluentd. The user places configs and starts the tool themselves.
 
-6. **MCP not yet connected:** As of this writing neither MCP is connected to the working session and `uv`/`uvx` is not installed. Static authoring (Phase A) proceeds without them; live execution (Phases B–C) requires connecting both servers first.
+6. **MCP connection is a prerequisite:** run `clickstack-setup` first; it connects both MCP servers and validates write access.
 
 7. **`auditd` — out of scope for initial release:** `auditd` emits kernel-level structured `key=value` records (`syscall`, `auid`, `comm`, `exe`) that require a dedicated parser (e.g., `go-audit`, `laurel`) before ingestion. Its primary value is event correlation across record types (login → file access → privilege escalation), which is SIEM territory rather than general observability. Planned as Phase 6 / Task E1 when the security use case is explicitly targeted. SSH auth monitoring (Phase 2, via syslog) covers the most common operational security need without entering SIEM scope.
 

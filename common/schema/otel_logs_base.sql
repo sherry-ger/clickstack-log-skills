@@ -8,8 +8,8 @@
 -- are parameters. Replace __TABLE__ with the table name
 -- (e.g. nginx_access, app_logs) before running.
 --
--- Why one schema for every log type: Path B agents (Vector, Fluent Bit, Fluentd)
--- and Path C (OTel Collector gateway) all write the same table, so HyperDX's
+-- Why one schema for every log type: Vector, Fluent Bit, Fluentd and the OTel
+-- Collector gateway all write the same table, so HyperDX's
 -- native attribute features (facets, autocomplete, row panel) work everywhere.
 -- Parsed fields live in LogAttributes under OTel semantic-convention keys
 -- (common/COMMON.md §13). Each skill then adds typed MATERIALIZED columns for its

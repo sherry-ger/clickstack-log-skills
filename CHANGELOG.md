@@ -3,6 +3,24 @@
 High-level milestones. For the full task-by-task history — every bug found
 during live validation and exactly how it was fixed — see `prompt_plan.md`.
 
+## 2026-12-15 — Phase K: one canonical table per log type
+
+- Every skill now creates one table on ClickStack's canonical `otel_logs`
+  schema (`common/schema/otel_logs_base.sql`), and every agent — Vector,
+  Fluent Bit, Fluentd and the OTel Collector gateway — writes it. The old
+  split (hand-typed table for the agents, separate `<type>_otel_logs` table
+  for the gateway) and its duplicate dashboards, alerts and sources are gone.
+- Parsed fields live in `LogAttributes` under OTel semantic-convention keys;
+  hot fields are typed MATERIALIZED columns computed from them.
+  json-generic flattens nested JSON into dot keys; its native-`JSON` table
+  is kept as an opt-in variant.
+- Added `idx_timestamp` minmax to the base schema (raw-SQL time filters now
+  prune) and RunReveal-style `<table>_ip_hourly` rollups for IP/CIDR hunting.
+- Every MV runs as `clickstack_mv_definer`; a missing DEFINER caused
+  half-written inserts in K3. `common/scripts/lint_mv_definer.py` checks it.
+- Parity-tested per skill: the same input through each agent produced
+  identical typed columns.
+
 ## 2026-07-09 — D3: clickstack-json-generic complete
 
 - Added `clickstack-json-generic`: ingestion for arbitrary NDJSON logs with
