@@ -192,14 +192,12 @@ yet at this point in setup, so it would return nothing useful.
 
 ## Step 5 — Register the ClickStack data source (required for Search)
 
-Same situation as every other skill — see `setup/data_source_registration.md`
-for the full investigation. Manual path: ClickHouse Cloud console → your
-service → ClickStack/HyperDX tab → Team Settings → Sources → Add Source →
-`logs` database → `json_generic` table → key columns: Timestamp → `Timestamp`,
-Body → `Body`, Severity Text → `SeverityText`, Service Name → `ServiceName`
-(here `ServiceName` IS the right column, unlike syslog — see that skill's
-README for why the two differ: json-generic's `ServiceName` genuinely
-identifies the emitting service when mapped, same role as nginx/apache's).
+Same procedure as `clickstack-nginx/SKILL.md` Step 4 (Path B column): register with
+`clickstack_save_source`, UI fallback only if it errors. Use `tableName: json_generic` and
+Service Name → `ServiceName` (here it does identify the emitting service). Two differences:
+**omit `eventAttributesExpression`**, because `LogAttributes` here is a `JSON` column, not the
+Map that field expects (its paths stay queryable in SQL as `LogAttributes.<path>`). Also omit
+`metadataMaterializedViews`: `json_generic_paths_seen_15m` is a path inventory, not a kv rollup.
 
 ---
 

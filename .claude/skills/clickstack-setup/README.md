@@ -96,34 +96,36 @@ Verify by asking Claude to call `clickstack_list_sources`.
 
 ---
 
-## Registering a data source — no working API today; likely a bug, not by design
+## Registering a data source
 
-**Registering a new data source has no MCP tool** (confirmed by checking the full
-`clickstack_*` catalog). It's supposed to have a REST API too, but that API currently
-doesn't work for this project's managed ClickStack service. Full investigation in
-`setup/data_source_registration.md` — summarized here so it isn't re-litigated:
+**Works through the ClickStack MCP's `clickstack_save_source`.** Tested 2026-12-15 against this
+project's managed ClickStack service: creating a source (`syslog_otel_logs`) and full-replace
+updates of the 4 existing Path B sources were both honored. The tool's own description says
+managed instances reject creation and honor only `disabled` on update; that was not the case
+here. Each skill's `SKILL.md` has the exact field mapping for its tables.
 
-There are **two different products** with similarly-named API docs, easy to confuse:
-- **Self-hosted HyperDX** (open source, you run your own instance) has its own full CRUD
-  API — `GET`/`POST`/`PUT`/`DELETE` on sources. This is real and it works (for self-hosted).
-- **Managed ClickStack** (what this project connects to, via `mcp.clickhouse.cloud/clickstack`)
-  is part of the general ClickHouse Cloud OpenAPI spec instead. Downloaded and parsed that
-  spec directly (`https://api.clickhouse.cloud/v1`, ground truth, not a docs-page summary):
-  `.../clickstack/sources` supports **`GET` only** today. No `POST`.
+What we tested, and what didn't work earlier:
 
-**This looks like a bug not an intentional limitation** — ClickStack's docs page (`https://clickhouse.com/docs/clickstack/api-reference`) documents a `createSource` operation, it just doesn't work when called. Revisit this
-periodically rather than assuming it'll never work.
+| Date | Path | Result |
+|---|---|---|
+| 2026-07 | `POST /api/v2/sources` (HyperDX REST) | 404 on managed ClickStack |
+| 2026-07 | Cloud OpenAPI `.../clickstack/sources` | `GET` only; no `POST` in the spec at the time |
+| 2026-12-15 | MCP `clickstack_save_source` create + update | **Works.** Sources saved, `keyColumns` populated, bare-text search returns rows |
+| 2026-12-15 | Cloud control-plane `POST .../clickstack/sources` (beta) | Not tested; the MCP path worked first |
 
-**Webhooks are a different story — that one really does look like an unbuilt feature.
+The mapping that matters most is the **implicit column** (`implicitColumnExpression: Body`).
+Sources registered without it fail every bare-text search with "Can not search bare text
+without an implicit column set".
 
-**Important - Workaround** Current mitigation, until the `createSource` API is fixed:
+**Manual fallback** (no MCP, or the tool errors):
 
 1. ClickHouse Cloud console → your service → the ClickStack/HyperDX tab
-2. **Team Settings → Sources** (or **Data Sources**) → **Add Source**
-3. Choose the database/table, then set key columns (Timestamp, Body, SeverityText, ServiceName)
+2. **Team Settings → Sources** → **Add Source**
+3. Choose the database/table, then set Timestamp, Body, default search column (`Body`),
+   Severity Text and Service Name as listed in the skill's `SKILL.md`
 4. Save
 
-This applies to every `clickstack-*` log skill — see each skill's `SKILL.md` Step 4.
+**Webhooks still have no create API**; that one really does look like an unbuilt feature.
 
 ---
 

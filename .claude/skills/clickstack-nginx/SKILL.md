@@ -205,46 +205,42 @@ registered sources. Skip this step and the user will get a working dashboard but
 *nothing* when they go looking for their nginx logs in Search — this is the single
 biggest point of confusion for a first-time user, so don't treat it as optional.
 
-**Currently no working way to register a source via API — MCP or REST.** Investigated
-thoroughly (see `setup/data_source_registration.md`): no MCP tool exists, and the
-documented REST path (`POST /api/v2/sources`) 404s against this managed ClickStack service
-today. Likely a bug or rollout gap rather than a permanent limitation (revisit later) — for
-now, don't offer the user an automated path; go straight to manual UI registration.
+**Register it with `clickstack_save_source`.** Live-validated 2026-12-15 on managed ClickStack:
+both create and full-replace update are honored, even though the tool's own description says
+managed instances accept only the `disabled` toggle.
 
-**This step is per-table, so it's per-path.** Substitute the table name for the chosen path:
-`nginx_access` for Path B, `nginx_otel_logs` for Path C. If the user chose both, they need
-**two** source registrations — one per table. (Path C's pilot registration during development
-is source id `6a57e89528960d92789ef48f`, for reference only; a fresh deployment must register
-its own.)
+**This step is per-table, so it's per-path:** `nginx_access` for Path B, `nginx_otel_logs` for
+Path C, both if the user chose both.
 
-Call `clickstack_list_sources` and check whether a source backed by the chosen path's table
-already exists (compare against the table/database, not just by name). If it already
-exists, skip to Step 5.
+1. Call `clickstack_list_sources`. Take the `connectionId` and look for a source whose `table`
+   is `logs.<table>` (match on table, not name).
+2. Call `clickstack_save_source`. Omit `id` to create; pass the existing source's `id` to fix
+   its mappings. An update is a **full replace**, so always send every field below:
 
-**If not found**, tell the user, verbatim in substance:
-> To see nginx logs in HyperDX's Search tab (the dashboard already works without
-> this), the table needs to be registered as a data source — there's no API for this,
-> only the UI:
-> 1. Open the HyperDX UI (ClickHouse Cloud console → your service → the ClickStack/HyperDX tab)
-> 2. Go to **Team Settings → Sources** (or **Data Sources**)
-> 3. Click **Add Source**
-> 4. Choose the `logs` database → `<nginx_access | nginx_otel_logs>` table
-> 5. Set the key columns when prompted:
->    - Timestamp column: `Timestamp`
->    - Body column: `Body`
->    - Severity Text column: `SeverityText`
->    - Service Name column: `ServiceName`
-> 6. Save, then let me know — I'll confirm it's picked up.
+   | Field | Path B (`nginx_access`) | Path C (`nginx_otel_logs`) |
+   |---|---|---|
+   | `kind` / `databaseName` / `tableName` | `log` / `logs` / `nginx_access` | `log` / `logs` / `nginx_otel_logs` |
+   | `timestampValueExpression`, `displayedTimestampValueExpression` | `Timestamp` | `Timestamp` |
+   | `defaultTableSelectExpression` | `Timestamp, ServiceName, SeverityText, Body` | same |
+   | `bodyExpression`, `implicitColumnExpression` | `Body` | `Body` |
+   | `severityTextExpression` / `severityNumberExpression` | `SeverityText` / `SeverityNumber` | same |
+   | `serviceNameExpression` | `ServiceName` | `ServiceName` |
+   | `traceIdExpression` / `spanIdExpression` | `TraceId` / `SpanId` | same |
+   | `eventAttributesExpression` | `LogAttributes` | `LogAttributes` |
+   | `resourceAttributesExpression` | omit | `ResourceAttributes` |
+   | `metadataMaterializedViews` | `{"kvRollupTable": "nginx_access_kv_rollup_15m", "granularity": "15 minute"}` | omit (no kv rollup on Path C) |
 
-The key columns are the same for both paths — Path C's table carries the identical
-`Timestamp`/`Body`/`SeverityText`/`ServiceName` core columns (that's the point of the shared
-convention in `common/COMMON.md` §6), it just keeps the parsed nginx fields in a map instead
-of typed columns.
+   `implicitColumnExpression` matters most. Without it every bare-text search (a term with no
+   field name) fails with "Can not search bare text without an implicit column set". `Body`
+   carries a `lower(Body)` text index, so it's the right column.
+3. Re-call `clickstack_list_sources` and confirm `keyColumns` shows `body`, `severityText` and
+   `serviceName`. Once rows are flowing, `clickstack_search` with a bare term must return rows.
 
-Wait for the user's confirmation, then re-call `clickstack_list_sources` to verify the
-new source appears. Once it does, call `clickstack_describe_source` on it once to confirm
-the column mapping matches the path's DDL (`custom_table.sql` for Path B,
-`otel_gateway_table.sql` for Path C).
+**Fallback if `clickstack_save_source` errors** (quote the exact error in the final report):
+have the user register it in the UI. ClickHouse Cloud console → your service → ClickStack/HyperDX tab → Team Settings → Sources → Add Source → `logs` database →
+`<nginx_access | nginx_otel_logs>` table → Timestamp `Timestamp`, Body `Body`, default search
+(implicit) column `Body`, Severity Text `SeverityText`, Service Name `ServiceName`. Then confirm
+with `clickstack_list_sources`.
 
 If the user wants to defer this entirely (e.g. running unattended), proceed to Step 5 —
 nothing downstream depends on it — but flag clearly in the final report that Search will

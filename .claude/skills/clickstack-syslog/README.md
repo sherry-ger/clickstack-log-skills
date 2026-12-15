@@ -67,12 +67,9 @@ Path C uses the same agent without the shared-table problem.
 | **Dashboard** | "Syslog Overview (OTel Gateway)" — 16 tiles, full parity |
 | **Alerts** | Error Rate >5% and SSH Brute-Force (>50 failed logins/5min) — full parity |
 
-**Not automated — a required manual step (same as nginx/apache):** registering
-`logs.syslog` as a HyperDX data source, so it shows up in the **Search** tab. The
-REST API that's supposed to support this currently doesn't work against managed
-ClickStack — looks like a bug, not a permanent limitation. The manual UI path
-itself is confirmed fully working (verified end-to-end for nginx/apache — see
-`setup/data_source_registration.md`). See "Data source registration" below.
+**Data source registration:** the skill registers `logs.syslog` (and `logs.syslog_otel_logs`
+on Path C) as HyperDX data sources with `clickstack_save_source`, so they show up in
+**Search**. See "Data source registration" below.
 
 **Reference note:** the schema and main dashboard follow a Grafana "Syslog
 Dashboard" screenshot the user provided — filters on Appname/Hostname/Severity +
@@ -366,27 +363,20 @@ UI (`spec.md` Known Gaps §8).
 Same situation as clickstack-nginx/apache: dashboards/alerts work immediately via
 `connectionId`, but HyperDX's Search tab needs the table registered as a
 source. **This is per-table, so running both paths means two registrations** —
-`logs.syslog` and `logs.syslog_otel_logs`. **Currently no working way to automate this** —
-no MCP tool, and the
-documented REST path (`POST /api/v2/sources`) 404s against this managed ClickStack
-service today (likely a bug or rollout gap, not permanent — see
-`setup/data_source_registration.md`, which also documents that the manual UI path
-itself is confirmed fully functional). For now, this is a manual, one-time UI step:
+`logs.syslog` and `logs.syslog_otel_logs`. The skill registers both with `clickstack_save_source` (SKILL.md Step 4), live-validated on
+managed ClickStack 2026-12-15. Mappings: Timestamp → `Timestamp`, Body → `Body`, default
+search (implicit) column → `Body`, Severity Text → `SeverityText`, event attributes →
+`LogAttributes`, and **Service Name → `appname`** on Path B or **`LogAttributes['appname']`**
+on Path C (NOT `ServiceName`; see the note below).
+
+Manual fallback (no MCP, or the tool errors):
 
 1. Open the HyperDX UI (ClickHouse Cloud console → your service → the ClickStack/HyperDX tab)
-2. **Team Settings → Sources** (or **Data Sources**) → **Add Source**
+2. **Team Settings → Sources** → **Add Source**
 3. Database `logs`, table `syslog` (Path B) or `syslog_otel_logs` (Path C)
-4. Key columns: Timestamp → `Timestamp`, Body → `Body`, Severity Text → `SeverityText`,
-   **Service Name → `appname`** on Path B (NOT `ServiceName` — see note below)
+4. Set the mappings above, including the default search column `Body`. If the UI won't take
+   `LogAttributes['appname']` for Path C's Service Name, use `ServiceName`
 5. Save
-
-**Path C differs on the Service Name mapping.** `appname` is not a column on
-`logs.syslog_otel_logs` — it's a `LogAttributes` entry — so it can't be selected as a key
-column. Map **Service Name → `ServiceName`** there, accepting that it carries the pipeline
-label (`syslog` / `ssh-auth`) rather than the emitting program. Program-level filtering is
-still available via `LogAttributes['appname']` in queries, which every dashboard tile
-already uses. This is a concrete, if minor, cost of Path C's map-based schema: the Search
-tab's Service Name facet becomes less useful for syslog than it is on Path B.
 
 **Why `appname`, not `ServiceName` (unlike nginx/apache):** nginx/apache's `ServiceName` column
 genuinely identifies the emitting instance (set via an env var per deployment), so it's the right

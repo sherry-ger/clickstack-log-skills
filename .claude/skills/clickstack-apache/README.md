@@ -21,12 +21,9 @@ the way clickstack-nginx's Phase A drafts were: correct in intent, not yet prove
 | **Dashboard** | "Apache Overview" — 20 tiles across 5 sections |
 | **Alerts** | Error Rate >5% and P95 Latency >2000ms (5-min windows) |
 
-**Not automated — a required manual step (same as nginx):** registering
-`logs.apache_access` as a HyperDX data source, so it shows up in the **Search**
-tab. The REST API that's supposed to support this currently doesn't work against
-managed ClickStack — looks like a bug, not a permanent limitation. This is a real
-gap in the "point at your logs and it works" promise, not a minor rough edge. See
-"Data source registration" below.
+**Data source registration:** the skill registers `logs.apache_access` as a HyperDX data
+source with `clickstack_save_source`, so it shows up in **Search**. See "Data source
+registration" below for the mappings and the manual UI fallback.
 
 **Reference note:** the Grafana dashboard originally used as a starting reference
 (`20465_rev1.json`, "Apache HTTP server") is a Prometheus mod_status exporter
@@ -189,20 +186,25 @@ set `webhookId` in `mcp/alerts.json` before executing `clickstack_save_alert`.
 
 ## Data source registration (required for Search)
 
-Same situation as clickstack-nginx: dashboards/alerts work immediately via
-`connectionId`, but HyperDX's Search tab needs `logs.apache_access` registered as
-a source. **Currently no working way to automate this** — no MCP tool, and the
-documented REST path (`POST /api/v2/sources`) 404s against this managed ClickStack
-service today (likely a bug or rollout gap, not permanent — see
-`setup/data_source_registration.md`, revisit later). For now, this is a manual,
-one-time UI step:
+Dashboards and alerts work immediately via `connectionId`, but HyperDX's Search tab needs
+`logs.apache_access` registered as a source.
+
+The skill registers it for you with the ClickStack MCP's `clickstack_save_source`
+(SKILL.md source-registration step), live-validated on managed ClickStack 2026-12-15.
+Mappings: Timestamp → `Timestamp`, Body → `Body`, default search (implicit) column → `Body`,
+Severity Text → `SeverityText`, Service Name → `ServiceName`, event attributes → `LogAttributes`.
+
+Manual fallback (no MCP, or the tool errors):
 
 1. Open the HyperDX UI (ClickHouse Cloud console → your service → the ClickStack/HyperDX tab)
-2. **Team Settings → Sources** (or **Data Sources**) → **Add Source**
+2. **Team Settings → Sources** → **Add Source**
 3. Database `logs`, table `apache_access`
-4. Key columns: Timestamp → `Timestamp`, Body → `Body`, Severity Text → `SeverityText`,
-   Service Name → `ServiceName`
+4. Set the mappings above, including the default search column `Body`
 5. Save
+
+Without it, dashboards and alerts still work, but Search shows nothing. A source registered
+without the implicit column fails every bare-text search with "Can not search bare text
+without an implicit column set"; fix it by re-saving with `Body` set.
 
 ---
 

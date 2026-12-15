@@ -26,10 +26,13 @@ and both Path C OTel gateways (otelcol-contrib 0.167.0). Fluent Bit and Fluentd 
 config; use Vector or Path C for that. The Path A `otel-collector.yaml` files are shelved and
 only pass `validate`.
 
-**Known gap:** registering a ClickHouse table as a HyperDX "data source" (
-required for the Search tab to show anything) has no working MCP tool or REST
-API today — it's a manual, one-time step per table via the HyperDX UI. This
-looks like a bug in the managed ClickStack API, not an intentional limitation.
+**Data source registration (resolved 2026-12):** registering a table as a HyperDX data source
+(needed for the Search tab and bare-text search) now works through the ClickStack MCP's
+`clickstack_save_source`. Each skill does it automatically. Tested paths:
+`POST /api/v2/sources` returned HTTP 404 (2026-07); the Cloud OpenAPI spec had `GET` only on
+`.../clickstack/sources` (2026-07); `clickstack_save_source` create + update succeeded with no
+error (2026-12-15). The beta control-plane `POST .../clickstack/sources` was not needed and
+not tested. Details: `.claude/skills/clickstack-setup/README.md`.
 
 ## Architecture
 
@@ -190,10 +193,9 @@ vector --config .claude/skills/clickstack-nginx/ingestion/vector.yaml
 otelcol-contrib --config .claude/skills/clickstack-nginx/ingestion/otel-gateway.yaml
 otelcol-contrib --config .claude/skills/clickstack-syslog/ingestion/otel-gateway.yaml
 
-# 4. Register the table as a HyperDX data source (manual, see "Known gap" above)
-#    One registration per table — running both nginx paths means two
-# ClickHouse Cloud console → your service → ClickStack/HyperDX tab →
-# Team Settings → Sources → Add Source
+# 4. Register the table as a HyperDX data source: the skill does this with
+#    clickstack_save_source. Manual fallback: ClickHouse Cloud console → your
+#    service → ClickStack/HyperDX tab → Team Settings → Sources → Add Source
 ```
 
 See `.claude/skills/clickstack-setup/README.md` for detailed MCP connection
@@ -212,10 +214,6 @@ dashboard, and ingestion details.
 │   │                         #   codecs, indexes, JSON type policy, MV registration
 │   ├── enrichment/           # GeoIP / user-agent enrichment SQL, shared across skills
 │   └── templates/            # Jinja2 templates for common MV/ingestion patterns
-├── setup/
-│   ├── mcp_tool_schemas.md          # Verified clickstack_* MCP tool parameter shapes
-│   ├── data_source_registration.md  # Full investigation of the data-source-registration gap
-│   └── test_dashboard.json          # Schema-discovery scratch dashboard (Task B2)
 ├── sample_logs/              # Real-world test data for each log type
 └── .claude/skills/
     ├── clickstack-setup/      # Meta-skill: connect MCPs, validate environment

@@ -137,20 +137,11 @@ footer for the full list and expected engines).
 
 ## Step 4 — Register the ClickStack data source (required for Search)
 
-Identical situation and procedure as `clickstack-nginx/SKILL.md` Step 4 — see that
-file for the full explanation of why this matters and the exact steps. Summary:
-
-- The dashboard and alerts (Steps 5–6) work regardless — they query `logs.apache_access`
-  directly via `connectionId`, not `sourceId`.
-- HyperDX's **Search** tab does not work without a registered source.
-- **Currently no working API path — MCP or REST.** Investigated thoroughly (see
-  `setup/data_source_registration.md`): no MCP tool exists, and the documented REST path
-  (`POST /api/v2/sources`) 404s against this managed ClickStack service today. Likely a bug
-  or rollout gap rather than a permanent limitation (revisit later) — for now, don't offer
-  the user an automated path here.
-- Go straight to the manual UI path: ClickHouse Cloud console → your service → ClickStack/
-  HyperDX tab → Team Settings → Sources → Add Source → `logs` database → `apache_access`
-  table → key columns (Timestamp, Body, SeverityText, ServiceName).
+Same procedure as `clickstack-nginx/SKILL.md` Step 4: register with `clickstack_save_source`,
+UI fallback only if it errors. The dashboard and alerts work without it; Search and bare-text
+queries don't. Use that step's Path B column with `tableName: apache_access` and
+`metadataMaterializedViews: {"kvRollupTable": "apache_access_kv_rollup_15m", "granularity":
+"15 minute"}`. Every other field is identical.
 
 ---
 

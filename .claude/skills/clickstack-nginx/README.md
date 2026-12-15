@@ -60,15 +60,11 @@ the same agent without the shared-table problem.
 | **Dashboard** | "Nginx Overview (OTel Gateway)" — 18 tiles (P95 Latency and Top Countries omitted) |
 | **Alerts** | Error Rate >5% and 4xx Spike >10/min (5-min windows) |
 
-**Not automated — a required manual step:** registering the table (`logs.nginx_access` on
-Path B, `logs.nginx_otel_logs` on Path C — both if you run both) as a
-HyperDX data source, so it shows up in the **Search** tab. There's no MCP tool for this,
-and the REST API that's supposed to support it (`POST /api/v2/sources`) currently
-doesn't work against managed ClickStack — looks like a bug, not an intentional
-limitation (see `setup/data_source_registration.md`). The dashboard and alerts work
-without it, but Search stays empty until you do it manually. This is a real gap in the
-"point at your logs and it works" promise, not a minor rough edge — see
-[Data source registration](#data-source-registration-required-for-search) below.
+**Data source registration:** the skill registers the table (`logs.nginx_access` on Path B,
+`logs.nginx_otel_logs` on Path C, both if you run both) as a HyperDX data source with
+`clickstack_save_source`, so it shows up in **Search** with bare-text search working. See
+[Data source registration](#data-source-registration-required-for-search) below for the
+mappings and the manual UI fallback.
 
 ---
 
@@ -368,22 +364,22 @@ not**: it only searches registered data sources, and neither `logs.nginx_access`
 `logs.nginx_otel_logs` is one automatically. **This is per-table, so running both paths means two
 registrations.**
 
-There's no MCP tool for this **and no REST API either**, confirmed by downloading and
-parsing the real managed-ClickStack OpenAPI spec directly — `.../clickstack/sources`
-supports `GET` only, no `POST` (see `setup/data_source_registration.md` for the full
-investigation, including a dead end chasing a self-hosted-HyperDX-only API that doesn't
-apply here). This is a one-time manual step:
+The skill registers it for you with the ClickStack MCP's `clickstack_save_source`
+(SKILL.md source-registration step), live-validated on managed ClickStack 2026-12-15.
+Mappings: Timestamp → `Timestamp`, Body → `Body`, default search (implicit) column → `Body`,
+Severity Text → `SeverityText`, Service Name → `ServiceName`, event attributes → `LogAttributes`.
+
+Manual fallback (no MCP, or the tool errors):
 
 1. Open the HyperDX UI (ClickHouse Cloud console → your service → the ClickStack/HyperDX tab)
-2. **Team Settings → Sources** (or **Data Sources**) → **Add Source**
+2. **Team Settings → Sources** → **Add Source**
 3. Database `logs`, table `nginx_access` (Path B) or `nginx_otel_logs` (Path C)
-4. Key columns: Timestamp → `Timestamp`, Body → `Body`, Severity Text → `SeverityText`,
-   Service Name → `ServiceName` — identical for both paths, since Path C carries the same core
-   columns and only differs in where the parsed fields live
+4. Set the mappings above, including the default search column `Body`
 5. Save
 
-Without either path, dashboards/alerts are fully functional but Search will show nothing
-for nginx. See `setup/data_source_registration.md` for the full investigation.
+Without it, dashboards and alerts still work, but Search shows nothing. A source registered
+without the implicit column fails every bare-text search with "Can not search bare text
+without an implicit column set"; fix it by re-saving with `Body` set.
 
 ---
 

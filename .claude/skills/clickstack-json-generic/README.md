@@ -224,14 +224,15 @@ user this explicitly before offering to create it.
 
 ## Data source registration (required for Search)
 
-Same situation as every other skill — no working automated path today (see
-`setup/data_source_registration.md`). Manual path: ClickHouse Cloud console →
-your service → ClickStack/HyperDX tab → Team Settings → Sources → Add Source
-→ `logs` database → `json_generic` table → key columns: Timestamp →
-`Timestamp`, Body → `Body`, Severity Text → `SeverityText`, Service Name →
-`ServiceName`. Unlike syslog, `ServiceName` IS the right column here when
-mapped — it genuinely identifies the emitting service, same role as
-nginx/apache's `ServiceName`.
+The skill registers `logs.json_generic` with `clickstack_save_source`, live-validated on managed
+ClickStack 2026-12-15. Mappings: Timestamp → `Timestamp`, Body → `Body`, default search
+(implicit) column → `Body`, Severity Text → `SeverityText`, Service Name → `ServiceName`
+(unlike syslog, it does identify the emitting service here). No event-attributes mapping:
+`LogAttributes` is a `JSON` column, not a Map.
+
+Manual fallback (no MCP, or the tool errors): ClickHouse Cloud console → your service →
+ClickStack/HyperDX tab → Team Settings → Sources → Add Source → `logs` database →
+`json_generic` table → the mappings above.
 
 ---
 

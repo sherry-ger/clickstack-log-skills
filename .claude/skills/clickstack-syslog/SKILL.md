@@ -253,37 +253,26 @@ Expected: 9 rows (`syslog_otel_logs` + 4 target tables + 4 MVs).
 
 ## Step 4 — Register the ClickStack data source (required for Search)
 
-Same situation as clickstack-nginx/apache — see either skill's README for the full
-explanation. **Per-table, so per-path:** register `syslog` for Path B,
-`syslog_otel_logs` for Path C, both if the user chose both. Summary:
+Same procedure as `clickstack-nginx/SKILL.md` Step 4: register with `clickstack_save_source`,
+UI fallback only if it errors. **Per-table, so per-path:** `syslog` for Path B,
+`syslog_otel_logs` for Path C, both if the user chose both. Differences from nginx:
 
-- The dashboard and alerts (Steps 5–6) work regardless — they query the table
-  directly via `connectionId`, not `sourceId`.
-- HyperDX's **Search** tab does not work without a registered source.
-- **No working automated path today** — no MCP tool, and the documented REST path
-  (`POST /api/v2/sources`) 404s against this managed ClickStack service. Likely a
-  bug or rollout gap (see `setup/data_source_registration.md`) — the manual UI path
-  itself is confirmed fully functional (verified end-to-end for nginx/apache:
-  `clickstack_search` and `clickstack_describe_source` both work correctly once a
-  source is registered via the UI).
-- Manual path: ClickHouse Cloud console → your service → ClickStack/HyperDX tab →
-  Team Settings → Sources → Add Source → `logs` database → `syslog` table → key
-  columns: Timestamp → `Timestamp`, Body → `Body`, Severity Text → `SeverityText`,
-  **Service Name → `appname`** (NOT `ServiceName`, unlike nginx/apache — `ServiceName`
-  here is just a static ingestion-pipeline label (`"syslog"`/`"ssh-auth"`), while
-  `appname` is what actually identifies the emitting program (`sshd`, `cron`,
-  `kernel`, ...). Same rule as nginx/apache — Service Name maps to whatever answers
-  "what produced this" — just a different column, since syslog's schema splits
-  hostname/appname/ServiceName three ways. See README.md's "Data source
-  registration" section for the full reasoning, including the related
-  `SeverityText` caveat for the SSH Auth sub-variant.
-- **Path C differs on that last point.** `appname` is not a column on
-  `logs.syslog_otel_logs` — it's a `LogAttributes` entry — so it cannot be chosen as the
-  Service Name key column. Map **Service Name → `ServiceName`** there, accepting that it
-  carries the pipeline label (`syslog` / `ssh-auth`) rather than the emitting program.
-  Everything else is the same: Timestamp → `Timestamp`, Body → `Body`, Severity Text →
-  `SeverityText`. Program-level filtering on Path C is done with
-  `LogAttributes['appname']` in queries, which the dashboard tiles already do.
+| Field | Path B (`syslog`) | Path C (`syslog_otel_logs`) |
+|---|---|---|
+| `serviceNameExpression` | `appname` | `LogAttributes['appname']` |
+| `defaultTableSelectExpression` | `Timestamp, ServiceName, SeverityText, hostname, appname, Body` | `Timestamp, ServiceName, SeverityText, Body` |
+| `traceIdExpression` / `spanIdExpression` | omit (no such columns) | `TraceId` / `SpanId` |
+| `resourceAttributesExpression` | omit | `ResourceAttributes` |
+| `metadataMaterializedViews` | `{"kvRollupTable": "syslog_kv_rollup_15m", "granularity": "15 minute"}` | omit |
+
+Everything else is as for nginx: `Body` as body and implicit search column,
+`SeverityText`/`SeverityNumber`, `LogAttributes` as event attributes.
+
+**Why Service Name → `appname`, not `ServiceName`:** on syslog, `ServiceName` is a static
+pipeline label (`syslog` / `ssh-auth`); `appname` identifies the emitting program (`sshd`,
+`cron`, `kernel`). On Path C it lives in the `LogAttributes` map. `serviceNameExpression`
+accepts the map expression (validated 2026-12-15). If the UI fallback's column picker won't
+take it, use `ServiceName` there.
 
 ---
 
