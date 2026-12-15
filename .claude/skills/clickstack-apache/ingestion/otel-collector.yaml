@@ -1,8 +1,13 @@
 # =============================================================================
 # otel-collector.yaml — Apache access log ingestion for ClickStack (Path A)
 # =============================================================================
-# UNTESTED — authored statically, not yet run against a live OTel Collector.
-# Verify before production use.
+# STATUS: SHELVED, VALIDATE-ONLY. Path A (OTLP -> ClickStack's shared otel_logs
+# table) was deliberately shelved (spec.md §2): every log type would land in one
+# shared table. Skills do not offer this file. It passes `otelcol-contrib validate`
+# on 0.167.0 (2026-12-14) but has NEVER sent live data; a live test would write
+# into the shared table this project rejected. For an OTel Collector option use
+# Path C (otel-gateway.yaml) where the skill has one.
+# =============================================================================
 #
 # PATH A vs PATH B: see clickstack-nginx/ingestion/otel-collector.yaml header —
 # identical trade-off. Use Path B (vector.yaml) unless you need trace
@@ -35,13 +40,14 @@ extensions:
 
   file_storage:
     directory: /var/lib/otelcol/queue
+    create_directory: true
     timeout:   10s
 
 # =============================================================================
 # RECEIVERS
 # =============================================================================
 receivers:
-  filelog:
+  file_log:   # not `filelog`: deprecated alias, warns on startup since 0.156
     include:
       - ${env:APACHE_LOG_PATH}
     start_at: beginning
@@ -56,13 +62,6 @@ receivers:
           parse_from: attributes.time_local
           layout: '%d/%b/%Y:%H:%M:%S %z'
 
-      - type: int_parser
-        on_error: send
-        parse_from: attributes.status
-
-      - type: int_parser
-        on_error: send
-        parse_from: attributes.body_bytes_sent
 
 # =============================================================================
 # PROCESSORS
@@ -73,6 +72,11 @@ processors:
     log_statements:
       - context: log
         statements:
+          # Cast to int before any numeric comparison. `int_parser` is not a stanza
+          # operator ("unsupported type"); OTTL's Int() is the working equivalent,
+          # the same fix the Path C gateway uses.
+          - set(attributes["status"], Int(attributes["status"]))
+          - set(attributes["body_bytes_sent"], Int(attributes["body_bytes_sent"]))
           - set(severity_number, 17) where attributes["status"] >= 500
           - set(severity_text, "ERROR") where attributes["status"] >= 500
           - set(severity_number, 13) where attributes["status"] >= 400 and attributes["status"] < 500
@@ -112,9 +116,6 @@ processors:
         key:   service.name
         value: apache
 
-  batch:
-    timeout:         10s
-    send_batch_size: 10000
 
 # =============================================================================
 # CONNECTORS
@@ -124,7 +125,10 @@ connectors:
     default_pipelines: [logs/main]
     error_mode: ignore
     table:
-      - statement: attributes["http.response.status_code"] == nil
+      # `condition` with a context-qualified path: since 0.163 routing rules are
+      # validated at startup and a bare `attributes[...]` statement fails context
+      # inference. Same form as the Path C gateways.
+      - condition: log.attributes["http.response.status_code"] == nil
         pipelines: [logs/dead_letter]
 
 # =============================================================================
@@ -147,6 +151,12 @@ exporters:
       storage:       file_storage
       num_consumers: 4
       queue_size:    5000
+      # Batching lives in the exporter's queue: the batch processor is deprecated
+      # since otelcol-contrib 0.167. Same limits it had: 10000 items or 10s.
+      batch:
+        flush_timeout: 10s
+        sizer:         items
+        min_size:      10000
 
   file/dead_letter:
     path: /var/log/otelcol/apache_dead_letter.json
@@ -163,13 +173,12 @@ service:
 
   pipelines:
     logs:
-      receivers:  [filelog]
+      receivers:  [file_log]
       processors: [transform, resource]
       exporters:  [routing]
 
     logs/main:
       receivers:  [routing]
-      processors: [batch]
       exporters:  [otlphttp]
 
     logs/dead_letter:
@@ -180,4 +189,11 @@ service:
     logs:
       level: warn
     metrics:
-      address: 0.0.0.0:8889
+      # The `address:` shorthand is rejected ("has invalid keys: address") on
+      # current collectors; this is the reader form the Path C gateways use.
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1   # collector self-metrics; keep off public interfaces
+                port: 8889

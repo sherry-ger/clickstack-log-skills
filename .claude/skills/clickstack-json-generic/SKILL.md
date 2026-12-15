@@ -259,10 +259,9 @@ LogAttributes object preserved.
 **Fluentd:** `ingestion/fluentd.conf` — legacy environments only, edit the ERB
 CUSTOMIZE points.
 
-**OTel Collector (Path A):** `ingestion/otel-collector.yaml` — writes to
-`otel_logs` instead of `logs.json_generic`; simpler than Path B here since
-`otel_logs`' `LogAttributes` is already a flexible `Map`, no JSON-type tuning
-needed. Edit the `timestamp.parse_from`/severity/service CUSTOMIZE points.
+**Do not offer `ingestion/otel-collector.yaml`.** It's the shelved Path A config (OTLP →
+shared `otel_logs`), kept for history; it passes `validate` but has never sent live data.
+If the user asks for it, explain why it was shelved (`spec.md` §2).
 
 ---
 
@@ -300,7 +299,7 @@ SKILL.md for the exact pattern; identical here.
 | `ingestion/vector.yaml` | Vector pipeline template (recommended) | No |
 | `ingestion/fluent-bit.conf` + `parsers.conf` + `severity_service.lua` | Fluent Bit pipeline template | No |
 | `ingestion/fluentd.conf` | Fluentd pipeline template (legacy) | No |
-| `ingestion/otel-collector.yaml` | OTel Collector pipeline template (Path A) | No |
+| `ingestion/otel-collector.yaml` | Shelved Path A, validate-only, not offered | No |
 | `mcp/dashboard.json` | 7-tile starter dashboard (FINAL) | Yes |
 | `mcp/alerts.json` | 1 conditional error-rate alert (FINAL) | Yes — confirmed firing with real test data |
 | `test/validate.sql` | Generic tile queries + worked LogAttributes.<path> examples | Partial — Section 1 verified live, Section 2 queries not individually re-run

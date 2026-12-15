@@ -407,7 +407,7 @@ four are Path B; the OTel Collector gateway is Path C and covers both variants i
   distinguished by `ServiceName`. If the user only wants one variant, tell them to delete
   the other pipeline from `service.pipelines` rather than running a second collector.
 - Requires `otelcol-contrib` (the contrib distro — core has none of these components).
-  Validated against **0.156.0**.
+  Validated against **0.167.0** (re-validated 2026-12-14; originally 0.156.0).
 - Writes over **HTTPS :8443**, the same interface `mcp-clickhouse` uses. The native
   `tcp://`/`clickhouse://` protocol is not needed.
 - `create_schema: false` is deliberate — the Step 3d table must already exist or the
@@ -418,7 +418,8 @@ four are Path B; the OTel Collector gateway is Path C and covers both variants i
   replaying logs older than the TTL inserts them and ClickHouse immediately drops the
   whole part, with every success metric reporting success — verified live. Raise or drop
   the TTL before any historical backfill.
-- Attribute names in the transform were confirmed by observation on 0.156.0, not
+- Attribute names in the transform were confirmed by observation on 0.156.0 and re-confirmed
+  on 0.167.0 (2026-12-14), not
   guessed — see the findings block in the file's header if the user is on a different
   version and something doesn't map.
 

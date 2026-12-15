@@ -44,13 +44,14 @@ extensions:
   # records survive Collector restarts without data loss.
   file_storage:
     directory: /var/lib/otelcol/queue
+    create_directory: true   # same as the syslog gateway; first run otherwise fails
     timeout:   10s
 
 # =============================================================================
 # RECEIVERS
 # =============================================================================
 receivers:
-  filelog:
+  file_log:   # not `filelog`: deprecated alias, warns on startup since 0.156
     include:
       - ${env:NGINX_LOG_PATH}
     # OTel filelog receiver puts the raw log line into LogRecord.Body
@@ -106,7 +107,8 @@ processors:
         statements:
           # int_parser is not a valid stanza operator on otelcol-contrib
           # 0.156.0 (confirmed live 2026-07-15: "unsupported type
-          # 'int_parser'" — it does not exist as a filelog operator type).
+          # 'int_parser'" — it does not exist as a filelog operator type;
+          # still true on 0.167.0, re-checked 2026-12-14).
           # Cast via OTTL's Int() converter instead, before any numeric
           # comparison below.
           - set(attributes["status"], Int(attributes["status"]))
@@ -164,7 +166,7 @@ processors:
   # GeoIP enrichment (dummy placeholder, disabled) — see F4's dashboard note
   # on the omitted Top Countries tile. OTel-native equivalent of vector.yaml's
   # commented geoip_enrich/geoip_flatten transforms. Confirmed available in
-  # this otelcol-contrib 0.156.0 build (`geoip`, module
+  # otelcol-contrib 0.156.0 and again in 0.167.0 on 2026-12-14 (`geoip`, module
   # opentelemetry-collector-contrib/processor/geoipprocessor) before
   # documenting — not assumed.
   #
@@ -258,7 +260,7 @@ service:
   pipelines:
     # Entry pipeline: parse + enrich → routing connector.
     logs:
-      receivers:  [filelog]
+      receivers:  [file_log]
       processors: [transform, resource]
       exporters:  [routing]
 
@@ -277,7 +279,8 @@ service:
       level: warn
     metrics:
       # `address:` shorthand is deprecated on otelcol-contrib 0.156.0
-      # (confirmed live 2026-07-15: "has invalid keys: address") — the
+      # (confirmed live 2026-07-15: "has invalid keys: address"; still
+      # rejected on 0.167.0, re-checked 2026-12-14) — the
       # `readers`/`pull`/`exporter` structure below is the current syntax.
       # Exposes otelcol_exporter_sent_log_records per exporter at :8888/metrics.
       # Compare file/dead_letter count vs clickhouse count to monitor parse error rate.

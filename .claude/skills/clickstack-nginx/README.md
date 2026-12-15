@@ -238,7 +238,7 @@ uses. The native `tcp://`/`clickhouse://` protocol is not required (confirmed li
 **Requirements and gotchas, all found during live validation:**
 
 - Needs the **contrib** distro (`otelcol-contrib`) — the core distro has neither the
-  `clickhouse` exporter nor the `filelog` receiver. Validated on **0.156.0**; the config uses
+  `clickhouse` exporter nor the `filelog` receiver. Validated on **0.167.0** (re-validated 2026-12-14; originally 0.156.0); the config uses
   current-generation syntax that older versions reject.
 - **The table must exist before the collector starts.** `create_schema: false` means the
   exporter won't create it, and it hard-fails at startup on a missing or mismatched table.

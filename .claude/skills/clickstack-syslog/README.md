@@ -248,7 +248,7 @@ One collector, two pipelines, one table — a `syslog` receiver for the TCP list
 
 **Requirements and gotchas, all found during live validation:**
 
-- Needs the **contrib** distro; validated on **0.156.0**. Note `file_log` is the current
+- Needs the **contrib** distro; validated on **0.167.0** (re-validated 2026-12-14; originally 0.156.0). Note `file_log` is the current
   name — `filelog` is a deprecated alias that logs a startup warning.
 - **The table must exist before the collector starts.** `create_schema: false` means the
   exporter won't create it and hard-fails at startup on a missing or mismatched table.

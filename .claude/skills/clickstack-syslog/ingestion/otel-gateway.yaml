@@ -16,7 +16,7 @@
 #
 # Collector distribution: otelcol-contrib required (syslog + file_log
 #   receivers, routing connector, clickhouse exporter, and file_storage
-#   extension are all contrib-only). Validated against 0.156.0.
+#   extension are all contrib-only). Validated against 0.167.0 (re-validated 2026-12-14).
 #
 # TWO PIPELINES, ONE TABLE — mirroring Path B's two Vector configs:
 #
@@ -36,7 +36,9 @@
 #   table's second ORDER BY component, so the two cluster apart on disk.
 #
 # -----------------------------------------------------------------------------
-# LIVE-OBSERVED RECEIVER BEHAVIOUR (2026-07-30, otelcol-contrib 0.156.0)
+# LIVE-OBSERVED RECEIVER BEHAVIOUR (2026-07-30, otelcol-contrib 0.156.0;
+# re-confirmed on 0.167.0 2026-12-14: severity derivation from PRI, the
+# facility / facility_code swap, and procid all still map as described below)
 # -----------------------------------------------------------------------------
 # The Path A draft (ingestion/otel-collector.yaml) guessed at the syslog
 # receiver's output and said so in its own header. It was checked here by
@@ -185,7 +187,7 @@ receivers:
 
   # ---------------------------------------------------------------------------
   # SSH auth log: tail the file directly. `file_log`, not `filelog` — the
-  # latter is a deprecated alias in 0.156.0 and logs a warning on startup.
+  # latter is a deprecated alias (0.156.0 and 0.167.0) and logs a startup warning.
   # ---------------------------------------------------------------------------
   file_log:
     include:

@@ -98,9 +98,9 @@ Two live, supported paths. Both write to a **dedicated per-log-type table** — 
 Writing every log type through ClickStack's managed OTLP endpoint into the one shared `otel_logs`
 table is feasible and officially supported, but was rejected: everything from every log type
 lands in a single table, which is a known bad outcome to manage. The research is preserved in
-`otel-native-migration-feasibility.md` and the decision in `spec.md` §2; the Path A config files
-remain in the nginx skill for institutional memory but the skill does not present them as an
-option. Note Path C does *not* inherit Path A's cross-log-type search or trace-correlation
+`otel-native-migration-feasibility.md` and the decision in `spec.md` §2; each skill keeps its
+Path A `ingestion/otel-collector.yaml` for institutional memory only. No skill presents it as an
+option. These configs pass `otelcol-contrib validate` on 0.167.0 but have never sent live data. Note Path C does *not* inherit Path A's cross-log-type search or trace-correlation
 benefit — it has the same `Body`+`LogAttributes` shape, just per-log-type tables.
 
 Every skill's core columns (`Timestamp`, `TraceId`, `SpanId`, `SeverityText`,

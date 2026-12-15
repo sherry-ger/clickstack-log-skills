@@ -160,7 +160,12 @@ carry an explicit caveat about `LogAttributes` population requiring extra
 JSON re-serialization (`cjson` for Fluent Bit, `to_json` for Fluentd) since
 neither tool has VRL's native object-assignment ergonomics.
 
-### Path A — OTel Collector (trace correlation)
+### Path A — OTel Collector (shelved)
+
+> **Shelved — not offered by the skill.** Path A sends to ClickStack's shared `otel_logs`
+> table, which this project rejected (`spec.md` §2). The config passes `otelcol-contrib
+> validate` on 0.167.0 but has never sent live data. Kept for reference only.
+
 
 ```bash
 export CLICKSTACK_OTLP_ENDPOINT=https://abc123.us-east-1.aws.clickhouse.cloud:4318

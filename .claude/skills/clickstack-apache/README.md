@@ -132,7 +132,11 @@ Update the two absolute path placeholders in `fluent-bit.conf` (`Parsers_File` a
 fluentd -c .claude/skills/clickstack-apache/ingestion/fluentd.conf
 ```
 
-### Path A — OTel Collector (trace correlation)
+### Path A — OTel Collector (shelved)
+
+> **Shelved — not offered by the skill.** Path A sends to ClickStack's shared `otel_logs`
+> table, which this project rejected (`spec.md` §2). The config passes `otelcol-contrib
+> validate` on 0.167.0 but has never sent live data. Kept for reference only.
 
 ```bash
 export CLICKSTACK_OTLP_ENDPOINT=https://abc123.us-east-1.aws.clickhouse.cloud:4318

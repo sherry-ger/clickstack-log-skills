@@ -61,17 +61,18 @@ Ask all questions before taking any action.
    - Vector (recommended — native ClickHouse sink, disk buffer, VRL parsing)
    - Fluent Bit (K8s DaemonSet deployments)
    - Fluentd (legacy environments only)
-   - OTel Collector (Path A — if trace correlation needed)
    - Default: Vector
 
-2. **Schema path?**
-   - Path B: custom `logs.apache_access` table (recommended — better query performance)
-   - Path A: OTel-native `otel_logs` table (if already running an OTel pipeline).
-     Note: materialized columns for Path A (`schema/otel_materialized_cols.sql`) are
-     intentionally identical to clickstack-nginx's — both log types share the same
-     generic OTel-semantic-convention column names on the shared table (see
-     `spec.md` §6). Running both skills' Path A setup is safe/idempotent.
-   - Default: Path B
+   **Do not offer Path A** (OTel Collector → the shared `otel_logs` table). It was
+   researched and deliberately shelved: every log type would land in one shared table.
+   `ingestion/otel-collector.yaml` and `schema/otel_materialized_cols.sql` remain for
+   institutional memory only. They pass `validate` but have never sent live data. If the user
+   explicitly asks for Path A, explain why it was shelved (`spec.md` §2,
+   `otel-native-migration-feasibility.md`). Note there is no Path C for this log type yet;
+   Path C covers nginx and syslog today.
+
+2. **Schema path:** don't ask. It's always Path B, the custom `logs.apache_access` table.
+   Path A is shelved (see question 1). Numbering is kept so later references still match.
 
 3. **Apache log format?**
    - Combined (default — `%h %l %u %t "%r" %>s %b "%{Referer}i" "%{User-agent}i"`)
@@ -97,8 +98,7 @@ Ask all questions before taking any action.
 
 ## Step 3 — Create schema (Path B)
 
-Skip this step if the user chose Path A (direct them to `schema/otel_materialized_cols.sql`
-— and mention it's shared with clickstack-nginx's copy, safe to run either/both).
+Path B is the only offered schema path for apache (Path A is shelved, see Step 2).
 
 ### 3a. Create database
 ```sql
@@ -231,13 +231,7 @@ Based on the user's answer in Step 2:
 - Env vars: `CLICKHOUSE_HOST`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`,
   `APACHE_LOG_PATH`, `APACHE_SERVICE_NAME`
 
-**OTel Collector (Path A):**
-- Output `ingestion/otel-collector.yaml`
-- Env vars: `CLICKSTACK_OTLP_ENDPOINT`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`,
-  `APACHE_LOG_PATH`
-- Remind them Path A writes to `otel_logs`, not `logs.apache_access` — and that if
-  clickstack-nginx's Path A is already set up, the materialized columns are already
-  shared (Step 2 note above).
+**Do not output `ingestion/otel-collector.yaml`**: it's the shelved Path A config (see Step 2).
 
 ---
 
@@ -251,7 +245,6 @@ Tell the user:
    - Vector: `vector --config /path/to/vector.yaml`
    - Fluent Bit: `fluent-bit -c /path/to/fluent-bit.conf --parser /path/to/parsers.conf`
    - Fluentd: `fluentd -c /path/to/fluentd.conf`
-   - OTel Collector: `otelcol-contrib --config /path/to/otel-collector.yaml`
 4. Wait 60–90 seconds for the first batch to flush.
 5. Verify data is flowing:
    ```sql
@@ -291,14 +284,14 @@ Tell the user:
 | File | Purpose | Live-verified? |
 |------|---------|-----------------|
 | `schema/custom_table.sql` | `logs.apache_access` table DDL | No |
-| `schema/otel_materialized_cols.sql` | Path A: materialized cols on `otel_logs` (shared with nginx) | No |
+| `schema/otel_materialized_cols.sql` | Shelved Path A: materialized cols on `otel_logs`, not offered | No |
 | `schema/rollup_mvs.sql` | 6 MVs: 2 metadata + 4 analytical | No |
 | `ingestion/vector.yaml` | Vector pipeline (recommended) | No |
 | `ingestion/fluent-bit.conf` | Fluent Bit pipeline | No |
 | `ingestion/parsers.conf` | Fluent Bit apache combined parser | No |
 | `ingestion/severity.lua` | Fluent Bit Lua enrichment filter | No |
 | `ingestion/fluentd.conf` | Fluentd pipeline (legacy) | No |
-| `ingestion/otel-collector.yaml` | OTel Collector pipeline (Path A) | No |
+| `ingestion/otel-collector.yaml` | Shelved Path A, validate-only, not offered | No |
 | `mcp/dashboard.json` | 20-tile Apache Overview dashboard (DRAFT) | No |
 | `mcp/alerts.json` | 2 threshold alerts (DRAFT) | No |
 | `test/sample_access.log` | 20 realistic test log lines | No (static data, no verification needed) |

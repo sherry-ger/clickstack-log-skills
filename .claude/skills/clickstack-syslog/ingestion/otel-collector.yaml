@@ -1,6 +1,13 @@
 # =============================================================================
 # otel-collector.yaml — Wire-protocol syslog ingestion for ClickStack (Path A)
 # =============================================================================
+# STATUS: SHELVED, VALIDATE-ONLY. Path A (OTLP -> ClickStack's shared otel_logs
+# table) was deliberately shelved (spec.md §2): every log type would land in one
+# shared table. Skills do not offer this file. It passes `otelcol-contrib validate`
+# on 0.167.0 (2026-12-14) but has NEVER sent live data; a live test would write
+# into the shared table this project rejected. For an OTel Collector option use
+# Path C (otel-gateway.yaml) where the skill has one.
+# =============================================================================
 #
 # PATH A vs PATH B:
 #   This config is Path A (OTel-native). Logs go to the standard otel_logs
@@ -43,6 +50,7 @@ extensions:
 
   file_storage:
     directory: /var/lib/otelcol/queue
+    create_directory: true
     timeout:   10s
 
 # =============================================================================
@@ -118,9 +126,6 @@ processors:
         key:   service.name
         value: syslog
 
-  batch:
-    timeout:         10s
-    send_batch_size: 10000
 
 # =============================================================================
 # EXPORTERS
@@ -142,6 +147,12 @@ exporters:
       storage:       file_storage
       num_consumers: 4
       queue_size:    5000
+      # Batching lives in the exporter's queue: the batch processor is deprecated
+      # since otelcol-contrib 0.167. Same limits it had: 10000 items or 10s.
+      batch:
+        flush_timeout: 10s
+        sizer:         items
+        min_size:      10000
 
 # =============================================================================
 # SERVICE
@@ -152,11 +163,18 @@ service:
   pipelines:
     logs:
       receivers:  [syslog]
-      processors: [transform, resource, batch]
+      processors: [transform, resource]
       exporters:  [otlphttp]
 
   telemetry:
     logs:
       level: warn
     metrics:
-      address: 127.0.0.1:8888   # collector self-metrics; keep off public interfaces
+      # The `address:` shorthand is rejected ("has invalid keys: address") on
+      # current collectors; this is the reader form the Path C gateways use.
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1   # collector self-metrics; keep off public interfaces
+                port: 8888

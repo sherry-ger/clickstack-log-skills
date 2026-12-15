@@ -354,7 +354,7 @@ gateway is Path C.
 - Tell the user to set env vars: `CLICKHOUSE_HOST`, `CLICKHOUSE_USER`,
   `CLICKHOUSE_PASSWORD`, `NGINX_LOG_PATH`, `NGINX_SERVICE_HOST`
 - Requires `otelcol-contrib` (the contrib distro — the core distro has neither the
-  `clickhouse` exporter nor the `filelog` receiver). Validated against **0.156.0**; the
+  `clickhouse` exporter nor the `filelog` receiver). Validated against **0.167.0** (re-validated 2026-12-14; originally 0.156.0); the
   config uses current-generation syntax that older versions reject.
 - The exporter writes to `logs.nginx_otel_logs` over **HTTPS on port 8443** — the same
   interface `mcp-clickhouse` uses. Confirmed live; the native `tcp://`/`clickhouse://`

@@ -1,6 +1,13 @@
 # =============================================================================
 # otel-collector.yaml — Generic NDJSON log ingestion for ClickStack (Path A)
 # =============================================================================
+# STATUS: SHELVED, VALIDATE-ONLY. Path A (OTLP -> ClickStack's shared otel_logs
+# table) was deliberately shelved (spec.md §2): every log type would land in one
+# shared table. Skills do not offer this file. It passes `otelcol-contrib validate`
+# on 0.167.0 (2026-12-14) but has NEVER sent live data; a live test would write
+# into the shared table this project rejected. For an OTel Collector option use
+# Path C (otel-gateway.yaml) where the skill has one.
+# =============================================================================
 #
 # PATH A vs PATH B:
 #   This config writes to the standard otel_logs table via the ClickStack OTLP
@@ -40,13 +47,14 @@ extensions:
 
   file_storage:
     directory: /var/lib/otelcol/queue
+    create_directory: true
     timeout:   10s
 
 # =============================================================================
 # RECEIVERS
 # =============================================================================
 receivers:
-  filelog:
+  file_log:   # not `filelog`: deprecated alias, warns on startup since 0.156
     include:
       - ${env:JSON_LOG_PATH}
     # filelog puts the raw log line into LogRecord.Body automatically — Body
@@ -95,9 +103,6 @@ processors:
         key:   service.name
         value: ${env:JSON_SERVICE_NAME}
 
-  batch:
-    timeout:         10s
-    send_batch_size: 10000
 
 # =============================================================================
 # CONNECTORS
@@ -109,7 +114,9 @@ connectors:
     table:
       # json_parser's on_error: send lets malformed lines through with no
       # parsed attributes at all — route those to dead letter.
-      - statement: attributes == nil or Len(attributes) == 0
+      # `condition` with a context-qualified path: since 0.163 routing rules are
+      # validated at startup and a bare `attributes` statement fails context inference.
+      - condition: log.attributes == nil or Len(log.attributes) == 0
         pipelines: [logs/dead_letter]
 
 # =============================================================================
@@ -132,6 +139,12 @@ exporters:
       storage:       file_storage
       num_consumers: 4
       queue_size:    5000
+      # Batching lives in the exporter's queue: the batch processor is deprecated
+      # since otelcol-contrib 0.167. Same limits it had: 10000 items or 10s.
+      batch:
+        flush_timeout: 10s
+        sizer:         items
+        min_size:      10000
 
   file/dead_letter:
     path: /var/log/otelcol/json_generic_dead_letter.json
@@ -148,13 +161,12 @@ service:
 
   pipelines:
     logs:
-      receivers:  [filelog]
+      receivers:  [file_log]
       processors: [transform, resource]
       exporters:  [routing]
 
     logs/main:
       receivers:  [routing]
-      processors: [batch]
       exporters:  [otlphttp]
 
     logs/dead_letter:
@@ -165,4 +177,11 @@ service:
     logs:
       level: warn
     metrics:
-      address: 0.0.0.0:8888
+      # The `address:` shorthand is rejected ("has invalid keys: address") on
+      # current collectors; this is the reader form the Path C gateways use.
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1   # collector self-metrics; keep off public interfaces
+                port: 8888
