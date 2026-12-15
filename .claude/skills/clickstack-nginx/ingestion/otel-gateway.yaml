@@ -1,22 +1,16 @@
 # =============================================================================
-# otel-gateway.yaml — Nginx ingestion for ClickStack (Path C: OTel Collector
-# gateway, per-log-type dedicated table)
+# otel-gateway.yaml — Nginx ingestion for ClickStack via an OTel Collector
+# (otelcol-contrib clickhouse exporter) into logs.nginx_access
 # =============================================================================
 #
-# PATH C vs PATH A vs PATH B:
-#   Path A (shelved, see spec.md §2): OTel Collector -> ClickStack's managed
-#     OTLP endpoint -> shared otel_logs table. Rejected — every log type in
-#     one table.
-#   Path B (vector.yaml): Vector -> logs.nginx_access, typed columns.
-#   Path C (this file): OTel Collector -> its own `clickhouse` exporter ->
-#     logs.nginx_otel_logs, a table dedicated to nginx only. Same
-#     Body/LogAttributes-map shape as otel_logs (a hard constraint of the
-#     clickhouse exporter's fixed INSERT statement — confirmed 2026-07-15
-#     against opentelemetry-collector-contrib/exporter/clickhouseexporter's
-#     source), but not shared with any other log type. Parsing logic below
-#     is copied from otel-collector.yaml (Path A draft) — only the exporter
-#     chain changed (otlphttp -> clickhouse, no more basicauth extension,
-#     no more routing to a shared endpoint).
+# Every agent in this directory (vector.yaml, fluent-bit.conf, fluentd.conf,
+# this file) writes the SAME table, logs.nginx_access, which uses ClickStack's
+# canonical otel_logs schema (common/schema/otel_logs_base.sql) plus typed
+# MATERIALIZED columns (schema/custom_table.sql). The clickhouse exporter's
+# fixed INSERT writes Body + the LogAttributes map, so this file only has to
+# emit the OTel semantic-convention keys listed in custom_table.sql; the typed
+# columns (status, request_uri, ...) are computed by ClickHouse.
+# create_schema: false — never let the exporter create its own table.
 #
 # Collector distribution: otelcol-contrib required (filelog receiver,
 #   routing connector, and file_storage extension are contrib-only).
@@ -27,7 +21,7 @@
 #
 # Architecture — two pipelines split by a routing connector:
 #
-#   filelog → transform → resource → routing ──(parsed)──► clickhouse exporter → logs.nginx_otel_logs
+#   filelog → transform → resource → routing ──(parsed)──► clickhouse exporter → logs.nginx_access
 #                                            └─(unparsed)─► file  → dead letter log
 #
 # Required environment variables:
@@ -36,7 +30,8 @@
 #   CLICKHOUSE_PASSWORD  ClickHouse Cloud password
 #   NGINX_LOG_PATH        path to nginx access log (e.g. /var/log/nginx/access.log)
 # Optional:
-#   NGINX_SERVICE_HOST    value for http.host attribute (default: "")
+#   NGINX_SERVICE_HOST    value for the server.address attribute (default: "")
+#   NGINX_SERVICE_NAME    ServiceName (default: nginx)
 # =============================================================================
 
 extensions:
@@ -65,7 +60,7 @@ receivers:
       # http.response.status_code and routes to the dead letter pipeline.
       - type: regex_parser
         on_error: send
-        regex: '^(?P<remote_addr>[^ ]*) [^ ]* (?P<remote_user>[^ ]*) \[(?P<time_local>[^\]]*)\] "(?P<request_method>[^ ]+) (?P<request_uri>[^ ]*) (?P<http_version>[^"]*)" (?P<status>[0-9]+) (?P<body_bytes_sent>[0-9]+) "(?P<http_referer>[^"]*)" "(?P<http_user_agent>[^"]*)"'
+        regex: '^(?P<remote_addr>[^ ]*) [^ ]* (?P<remote_user>[^ ]*) \[(?P<time_local>[^\]]*)\] "(?P<request_method>[^ ]+) (?P<request_uri>[^ ]*) (?P<http_version>[^"]*)" (?P<status>[0-9]+) (?P<body_bytes_sent>[0-9]+|-) "(?P<http_referer>[^"]*)" "(?P<http_user_agent>[^"]*)"'
         parse_to: attributes
         timestamp:
           parse_from: attributes.time_local
@@ -81,7 +76,7 @@ receivers:
       #
       # - type: regex_parser
       #   on_error: send
-      #   regex: '^(?P<remote_addr>[^ ]*) [^ ]* (?P<remote_user>[^ ]*) \[(?P<time_local>[^\]]*)\] "(?P<request_method>[^ ]+) (?P<request_uri>[^ ]*) (?P<http_version>[^"]*)" (?P<status>[0-9]+) (?P<body_bytes_sent>[0-9]+) "(?P<http_referer>[^"]*)" "(?P<http_user_agent>[^"]*)" (?P<request_time>[0-9.]+)'
+      #   regex: '^(?P<remote_addr>[^ ]*) [^ ]* (?P<remote_user>[^ ]*) \[(?P<time_local>[^\]]*)\] "(?P<request_method>[^ ]+) (?P<request_uri>[^ ]*) (?P<http_version>[^"]*)" (?P<status>[0-9]+) (?P<body_bytes_sent>[0-9]+|-) "(?P<http_referer>[^"]*)" "(?P<http_user_agent>[^"]*)" (?P<request_time>[0-9.]+)'
       #   parse_to: attributes
       #   timestamp:
       #     parse_from: attributes.time_local
@@ -112,11 +107,13 @@ processors:
           # Cast via OTTL's Int() converter instead, before any numeric
           # comparison below.
           - set(attributes["status"], Int(attributes["status"]))
+          # "-" = zero-byte response; Int("-") would leave the key nil.
+          - set(attributes["body_bytes_sent"], "0") where attributes["body_bytes_sent"] == "-"
           - set(attributes["body_bytes_sent"], Int(attributes["body_bytes_sent"]))
           # EXTENDED FORMAT (dummy placeholder, disabled): pairs with the
           # commented request_time regex group above. Once enabled, rename
           # to the OTel semantic convention key and cast to a float:
-          # - set(attributes["http.server.request.duration"], Double(attributes["request_time"]))
+          # - set(attributes["http.server.request.duration"], attributes["request_time"])
           # - delete_key(attributes, "request_time")
           # Severity from HTTP status code (integer comparison).
           - set(severity_number, 17) where attributes["status"] >= 500
@@ -143,24 +140,30 @@ processors:
           - delete_key(attributes, "http_referer")
           - set(attributes["http.version"], attributes["http_version"])
           - delete_key(attributes, "http_version")
+          - set(attributes["user.name"], attributes["remote_user"])
+          - delete_key(attributes, "remote_user")
+          - delete_key(attributes, "time_local")   # already in Timestamp
 
           # Normalise sentinel values to empty string.
           - replace_pattern(attributes["http.request.header.referer"], "^-$", "")
           - replace_pattern(attributes["client.address"], "^-$", "")
+          - replace_pattern(attributes["user.name"], "^-$", "")
 
-          # http.host from environment (combined format doesn't include Host header).
-          - set(attributes["http.host"], "${env:NGINX_SERVICE_HOST}")
+          # server.address from environment (combined format has no Host header).
+          # Same key set as vector.yaml / severity.lua / fluentd.conf — see
+          # schema/custom_table.sql. log.file.name (added by file_log) is the
+          # only extra key; it is harmless and useful when tailing several files.
+          - set(attributes["server.address"], "${env:NGINX_SERVICE_HOST:-}")
 
   # ---------------------------------------------------------------------------
-  # Resource: set service.name — becomes ServiceName column in
-  # logs.nginx_otel_logs (same derivation the clickhouse exporter uses for
-  # otel_logs' own ServiceName column).
+  # Resource: set service.name — becomes the ServiceName column in
+  # logs.nginx_access.
   # ---------------------------------------------------------------------------
   resource:
     attributes:
       - action: upsert
         key:   service.name
-        value: nginx
+        value: ${env:NGINX_SERVICE_NAME:-nginx}
 
   # ---------------------------------------------------------------------------
   # GeoIP enrichment (dummy placeholder, disabled) — see F4's dashboard note
@@ -178,11 +181,12 @@ processors:
   #      `transform` sets).
   #   3. context: record (not the default `resource`) — these are per-log-line
   #      attributes, not resource-level.
-  #   4. Attribute names differ from Vector's flat country_code/country_name/
-  #      city_name/latitude/longitude — this processor writes geo.country.iso_code,
-  #      geo.country_name, geo.city_name, geo.location.lat, geo.location.lon
-  #      into LogAttributes instead. Update otel_gateway_dashboard.json's Top
-  #      Countries tile (currently omitted) to read these keys once enabled.
+  #   4. This processor writes geo.country.iso_code, geo.location.lat/lon (which
+  #      the schema reads directly) plus geo.country_name and geo.city_name. The
+  #      schema reads geo.country.name / geo.locality.name (what vector.yaml
+  #      emits), so add a second transform after geoip with:
+  #        - set(attributes["geo.country.name"], attributes["geo.country_name"])
+  #        - set(attributes["geo.locality.name"], attributes["geo.city_name"])
   #
   # geoip:
   #   providers:
@@ -214,18 +218,17 @@ connectors:
 # EXPORTERS
 # =============================================================================
 exporters:
-  # Main: clickhouse exporter -> logs.nginx_otel_logs (Path C — this
-  # project's own dedicated table, NOT the shared otel_logs). create_schema:
-  # false — the table already exists (see schema/otel_gateway_table.sql,
-  # applied live in F1); this project owns its indexes/TTL/partitioning, not
-  # the exporter's own default DDL.
+  # Main: clickhouse exporter -> logs.nginx_access, the same table the other
+  # agents write. create_schema: false — the table is created from
+  # common/schema/otel_logs_base.sql + schema/custom_table.sql; this project
+  # owns its indexes/TTL/ORDER BY, not the exporter's default DDL.
   clickhouse:
     endpoint: https://${env:CLICKHOUSE_HOST}:8443
     username: ${env:CLICKHOUSE_USER}
     password: ${env:CLICKHOUSE_PASSWORD}
     database: logs
     create_schema: false
-    logs_table_name: nginx_otel_logs
+    logs_table_name: nginx_access
     timeout: 5s
     sending_queue:
       enabled:  true
@@ -264,7 +267,7 @@ service:
       processors: [transform, resource]
       exporters:  [routing]
 
-    # Main pipeline: successfully parsed records → logs.nginx_otel_logs.
+    # Main pipeline: successfully parsed records → logs.nginx_access.
     logs/main:
       receivers:  [routing]
       exporters:  [clickhouse]

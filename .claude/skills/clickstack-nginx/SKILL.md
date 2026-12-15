@@ -1,11 +1,11 @@
 ---
 name: clickstack-nginx
 description: >
-  Set up end-to-end Nginx access log ingestion into ClickStack Cloud. Offers two
-  live-validated ingestion paths: Path B (a typed logs.nginx_access table via
-  Vector/Fluent Bit/Fluentd) and Path C (an OTel-shaped logs.nginx_otel_logs
-  table via an OTel Collector gateway). Creates the table, materialized views,
-  an ingestion config, a Nginx Overview dashboard, and error-rate alerts.
+  Set up end-to-end Nginx access log ingestion into ClickStack Cloud. Creates
+  logs.nginx_access on ClickStack's canonical otel_logs schema plus typed
+  MATERIALIZED columns, rollup MVs, an ingestion config (Vector, Fluent Bit,
+  Fluentd or OTel Collector — all live-validated, all writing the same table),
+  a Nginx Overview dashboard, and error-rate alerts.
   Trigger phrases: "set up nginx logs", "ingest nginx access logs",
   "nginx clickstack", "nginx log ingestion", "parse nginx logs into clickhouse",
   "nginx observability", "nginx dashboard clickstack", "clickstack nginx"
@@ -15,12 +15,13 @@ description: >
 
 End-to-end Nginx access log ingestion for ClickStack Cloud.
 
-**Two supported paths, both live-validated.** Path B builds a typed `logs.nginx_access` table
-fed by Vector/Fluent Bit/Fluentd; Path C builds an OTel-shaped `logs.nginx_otel_logs` table
-fed by an OTel Collector gateway. Each has its own table, MVs, dashboard, and alerts, and they
-coexist without touching each other. **Step 2 asks the user to choose before anything is
-created** — don't assume Path B. (A third path, Path A → the shared `otel_logs` table, was
-researched and shelved; see Step 2.)
+**One table, four agents.** `logs.nginx_access` uses ClickStack's canonical `otel_logs`
+schema (`common/schema/otel_logs_base.sql`, from the ClickStack schema docs). Every agent
+— Vector, Fluent Bit, Fluentd, OTel Collector — emits the parsed fields into `LogAttributes`
+under OTel semantic-convention keys; ClickHouse derives typed columns (`status UInt16`,
+`request_uri`, `remote_addr`, …) from those keys as MATERIALIZED columns. The agent choice
+changes nothing downstream: same table, MVs, dashboard, alerts and source. Live parity test
+2026-12-15: all four agents produced identical rows, column for column.
 
 Read `common/COMMON.md` at the start for schema conventions, severity mappings,
 and codec/index rules that apply across all skills.
@@ -57,98 +58,51 @@ Call `clickstack_list_sources`. If it fails or is not connected:
 
 ## Step 2 — Ask the user these questions
 
-Ask all questions before taking any action. **Question 1 (the path) gates everything
-downstream** — do not create any table, MV, dashboard, alert, or ingestion config until
-it's answered, because each path has its own set of all five.
+Ask all questions before taking any action.
 
-1. **Which ingestion path?** (ask this first — it determines every artifact below)
-
-   | | **Path B** — typed table | **Path C** — OTel gateway |
-   |---|---|---|
-   | Table | `logs.nginx_access` | `logs.nginx_otel_logs` |
-   | Parsed fields | dedicated typed columns (`remote_addr IPv4`, `status UInt16`, …) | inside `LogAttributes Map(...)` |
-   | Ingestion agent | Vector / Fluent Bit / Fluentd | OTel Collector |
-   | Query performance | better (typed columns, targeted indexes) | good, but map lookups + casts |
-   | Latency tiles/alert | yes, with extended log format | **no** — pipeline captures no `request_time` |
-   | GeoIP / Top Countries | yes (Vector transform) | off by default — a commented-out `geoip` processor in `otel-gateway.yaml` enables it, but the Top Countries tile is omitted from the Path C dashboard until you do |
-   | Best when | you want the fastest queries and richest tiles | you're standardizing on OTel Collector as the agent across log types |
-
-   - Default: **Path B**
-   - **Both** is a valid answer — the two are designed to coexist (separate tables, MVs,
-     dashboards, and alert IDs; nothing is shared or overwritten). Run Steps 3–8 once per
-     chosen path.
-   - Path C's tradeoff is structural, not tunable: the OTel `clickhouse` exporter inserts a
-     fixed column list, so typed columns are unreachable. Say this plainly if the user asks
-     why Path C has no typed columns.
-
-   **Do not offer Path A** (OTel Collector → the shared `otel_logs` table). It was
-   researched and deliberately shelved — everything from every log type lands in one shared
-   table. `ingestion/otel-collector.yaml` and `schema/otel_materialized_cols.sql` remain in
-   this skill for institutional memory only. If the user explicitly asks for Path A, explain
-   why it was shelved (see `spec.md` §2 and `otel-native-migration-feasibility.md`) and
-   point them at Path C, which uses the same agent without the shared-table problem.
-
-2. **Ingestion tool?** — only ask if the user chose Path B; Path C is OTel Collector by
-   definition.
+1. **Ingestion agent?**
    - Vector (recommended — native ClickHouse sink, disk buffer, VRL parsing)
+   - OTel Collector (`otelcol-contrib`) — when the user standardizes on OTel as the agent
    - Fluent Bit (K8s DaemonSet deployments)
    - Fluentd (legacy environments only)
    - Default: Vector
 
-3. **Nginx log format?**
+   **Do not offer** OTLP into the shared, managed `default.otel_logs` table. Every log type
+   would land in one table (see `spec.md` §2). The OTel Collector option here writes
+   `logs.nginx_access` directly via the `clickhouse` exporter.
+
+2. **Nginx log format?**
    - Combined (default nginx format — `$remote_addr - $remote_user [$time_local] ...`)
-   - Extended (combined + `$request_time $upstream_response_time`) — enables latency tiles
-     **on Path B only**; Path C's parser has no `request_time` capture group, so extended
-     format buys it nothing today
-   - JSON (separate fields via `log_format json_access`) — **Path B only**; Path C's
-     `otel-gateway.yaml` ships a combined-format regex only
+   - With timing (`$request_time`, `$upstream_response_time`) — enables the latency tile
+     and alert. Easiest with Vector + nginx JSON `log_format` (Sub-case A at the bottom of
+     `vector.yaml`); the other agents have a commented capture to enable.
+   - JSON (`log_format json_access`) — Vector only (commented variant in `vector.yaml`)
    - Default: combined
 
-4. **Nginx log file path?**
+3. **Nginx log file path?**
    - Default: `/var/log/nginx/access.log`
 
-5. **Retention period?**
+4. **Retention period?**
    - Default: 30 days
-   - If user specifies a different value, substitute in the TTL line of `custom_table.sql`
+   - Substitute in the TTL line of `common/schema/otel_logs_base.sql` before running it
 
-6. **ServiceName?**
-   - Default: `nginx`
-   - If the user has multiple nginx instances, suggest using the hostname or
-     virtual host name
-   - Path B: set via the `NGINX_SERVICE_NAME` env var in the ingestion config
-   - Path C: **not env-driven** — edit the `resource` processor's
-     `service.name` value in `otel-gateway.yaml` directly (it's a literal `nginx`)
+5. **ServiceName?**
+   - Default: `nginx`, set via `NGINX_SERVICE_NAME` (every agent reads it)
+   - If the user has multiple nginx instances, suggest the hostname or virtual host name
 
 ---
 
 ## Step 3 — Create schema
 
-Run the sub-step for the path chosen in Step 2. If the user chose **both**, run both —
-the two tables and their MV sets are independent and safe to create side by side.
+Run these in order via `run_query` (split each file on `;`):
 
-### 3a. Create database (both paths)
-```sql
-CREATE DATABASE IF NOT EXISTS logs;
-```
-
-### 3b. Create main table — Path B
-Execute `schema/custom_table.sql` via `run_query`.
-
-If the user specified a non-default retention period, substitute the TTL interval
-before executing:
-```sql
--- Replace: TTL toDateTime(Timestamp) + INTERVAL 30 DAY
--- With:    TTL toDateTime(Timestamp) + INTERVAL <N> DAY
-```
-
-Verify:
-```sql
-SHOW CREATE TABLE logs.nginx_access;
-```
-Confirm: all typed columns present, `idx_lower_body` index present, ORDER BY and TTL correct.
-
-### 3c. Create materialized views — Path B
-Execute `schema/rollup_mvs.sql` via `run_query`.
+1. `CREATE DATABASE IF NOT EXISTS logs;`
+2. `common/schema/otel_logs_base.sql` with `__TABLE__` replaced by `nginx_access` (and the
+   TTL substituted if the user chose a non-default retention). **Do not change its columns**:
+   the OTel `clickhouse` exporter inserts this exact column set, and HyperDX expects it.
+3. `schema/custom_table.sql` — typed MATERIALIZED columns + their indexes. Its header lists
+   the `LogAttributes` keys every agent emits.
+4. `schema/rollup_mvs.sql` — kv/key rollups for HyperDX field discovery + 4 analytical MVs.
 
 Verify:
 ```sql
@@ -157,41 +111,11 @@ FROM system.tables
 WHERE database = 'logs' AND name LIKE 'nginx_%'
 ORDER BY name;
 ```
-Expected: 12 rows (nginx_access + 5 MVs + 6 target tables — see rollup_mvs.sql footer for full list).
+Expected: 13 rows (`nginx_access` + 6 MVs + 6 target tables — see the rollup_mvs.sql footer).
 
-### 3d. Create main table — Path C
-Execute `schema/otel_gateway_table.sql` via `run_query`.
-
-**Do not add, remove, or rename any column.** The 15 columns are dictated by the OTel
-`clickhouse` exporter's fixed `INSERT` statement; the exporter runs a `DESC TABLE` check at
-startup and refuses to start on any mismatch. `create_schema: false` in the exporter config
-means this project owns the engine, ORDER BY, TTL, and indexes — not the column set.
-
-If the user specified a non-default retention period, substitute the TTL interval as in 3b.
-
-Verify:
-```sql
-DESC TABLE logs.nginx_otel_logs;
-```
-Confirm: exactly 15 columns, `Timestamp DateTime64(9)` first, `LogAttributes` /
-`ResourceAttributes` / `ScopeAttributes` all `Map(LowCardinality(String), String)`.
-
-### 3e. Create materialized views — Path C
-Execute `schema/otel_gateway_rollup_mvs.sql` via `run_query`.
-
-These read `LogAttributes['...']` with explicit casts rather than typed columns. There are
-**3** analytical MVs, not Path B's 4 — no latency rollup exists, because neither the gateway's
-regex nor nginx's combined format captures a request-time field. Don't add one; there's
-nothing to aggregate.
-
-Verify:
-```sql
-SELECT name, engine
-FROM system.tables
-WHERE database = 'logs' AND name LIKE 'nginx_otel_%'
-ORDER BY name;
-```
-Expected: `nginx_otel_logs` + 3 MVs + 3 target tables.
+Never insert into the MATERIALIZED columns. ClickHouse rejects that in an explicit column
+list; with `input_format_skip_unknown_fields=1` (what every agent here uses) it ignores the
+value and recomputes it from `LogAttributes`.
 
 ---
 
@@ -209,28 +133,25 @@ biggest point of confusion for a first-time user, so don't treat it as optional.
 both create and full-replace update are honored, even though the tool's own description says
 managed instances accept only the `disabled` toggle.
 
-**This step is per-table, so it's per-path:** `nginx_access` for Path B, `nginx_otel_logs` for
-Path C, both if the user chose both.
-
 1. Call `clickstack_list_sources`. Take the `connectionId` and look for a source whose `table`
-   is `logs.<table>` (match on table, not name).
+   is `logs.nginx_access` (match on table, not name).
 2. Call `clickstack_save_source`. Omit `id` to create; pass the existing source's `id` to fix
    its mappings. An update is a **full replace**, so always send every field below:
 
-   | Field | Path B (`nginx_access`) | Path C (`nginx_otel_logs`) |
-   |---|---|---|
-   | `kind` / `databaseName` / `tableName` | `log` / `logs` / `nginx_access` | `log` / `logs` / `nginx_otel_logs` |
-   | `timestampValueExpression`, `displayedTimestampValueExpression` | `Timestamp` | `Timestamp` |
-   | `defaultTableSelectExpression` | `Timestamp, ServiceName, SeverityText, Body` | same |
-   | `bodyExpression`, `implicitColumnExpression` | `Body` | `Body` |
-   | `severityTextExpression` / `severityNumberExpression` | `SeverityText` / `SeverityNumber` | same |
-   | `serviceNameExpression` | `ServiceName` | `ServiceName` |
-   | `traceIdExpression` / `spanIdExpression` | `TraceId` / `SpanId` | same |
-   | `eventAttributesExpression` | `LogAttributes` | `LogAttributes` |
-   | `resourceAttributesExpression` | omit | `ResourceAttributes` |
-   | `metadataMaterializedViews` | `{"kvRollupTable": "nginx_access_kv_rollup_15m", "granularity": "15 minute"}` | omit (no kv rollup on Path C) |
+   | Field | Value |
+   |---|---|
+   | `kind` / `name` / `databaseName` / `tableName` | `log` / `nginx_access` / `logs` / `nginx_access` |
+   | `timestampValueExpression`, `displayedTimestampValueExpression` | `Timestamp` |
+   | `defaultTableSelectExpression` | `Timestamp, ServiceName, SeverityText, Body` |
+   | `bodyExpression`, `implicitColumnExpression` | `Body` |
+   | `severityTextExpression` / `severityNumberExpression` | `SeverityText` / `SeverityNumber` |
+   | `serviceNameExpression` | `ServiceName` |
+   | `traceIdExpression` / `spanIdExpression` | `TraceId` / `SpanId` |
+   | `eventAttributesExpression` / `resourceAttributesExpression` | `LogAttributes` / `ResourceAttributes` |
+   | `eventNameExpression` | `EventName` |
+   | `metadataMaterializedViews` | `{"kvRollupTable": "nginx_access_kv_rollup_15m", "granularity": "15 minute"}` |
 
-   `implicitColumnExpression` matters most. Without it every bare-text search (a term with no
+`implicitColumnExpression` matters most. Without it every bare-text search (a term with no
    field name) fails with "Can not search bare text without an implicit column set". `Body`
    carries a `lower(Body)` text index, so it's the right column.
 3. Re-call `clickstack_list_sources` and confirm `keyColumns` shows `body`, `severityText` and
@@ -238,7 +159,7 @@ Path C, both if the user chose both.
 
 **Fallback if `clickstack_save_source` errors** (quote the exact error in the final report):
 have the user register it in the UI. ClickHouse Cloud console → your service → ClickStack/HyperDX tab → Team Settings → Sources → Add Source → `logs` database →
-`<nginx_access | nginx_otel_logs>` table → Timestamp `Timestamp`, Body `Body`, default search
+`nginx_access` table → Timestamp `Timestamp`, Body `Body`, default search
 (implicit) column `Body`, Severity Text `SeverityText`, Service Name `ServiceName`. Then confirm
 with `clickstack_list_sources`.
 
@@ -250,19 +171,9 @@ be empty until this step is completed.
 
 ## Step 5 — Create dashboard
 
-If ClickStack MCP is connected, call `clickstack_save_dashboard` with the definition for the
-chosen path. If the user chose both, save both — they are separate dashboards with separate
-IDs, and neither modifies the other.
-
-| Path | Definition file | Dashboard name | Tiles |
-|------|-----------------|----------------|-------|
-| B | `mcp/dashboard.json` | "Nginx Overview" | 20 |
-| C | `mcp/otel_gateway_dashboard.json` | "Nginx Overview (OTel Gateway)" | 18 |
-
-**Path C is 18 tiles, not 20, by design.** P95 Latency and Top Countries are deliberately
-omitted — the data for them doesn't exist in this pipeline (see the Step 2 comparison table).
-They're recorded in the file's `_omitted_tiles` field. Don't "restore" them as always-null
-tiles.
+If ClickStack MCP is connected, call `clickstack_save_dashboard` with `mcp/dashboard.json`
+("Nginx Overview", 20 tiles). The tiles query the typed columns, so they work the same for
+every agent.
 
 If `clickstack_save_dashboard` returns an error, examine the error, adjust the tile/query
 shape, and retry. Document any schema corrections in `setup/mcp_tool_schemas.md` for future
@@ -275,7 +186,7 @@ clickstack_query_tile     →  run each tile (empty results are OK before data i
 ```
 
 If ClickStack MCP is not connected:
-- Output the contents of the path's dashboard file to the user with instructions:
+- Output the contents of `mcp/dashboard.json` to the user with instructions:
   "Save this file and use the HyperDX API or UI to create the dashboard manually."
 
 ---
@@ -287,24 +198,16 @@ If ClickStack MCP is connected:
 First, call `clickstack_get_webhook` and show the user available webhook destinations.
 Ask which webhook to use for alert notifications (or `null` to skip notifications).
 
-Then call `clickstack_save_alert` twice, using the definition file for the chosen path. Both
-files' `tileId`/`dashboardId` values point at that path's own dashboard from Step 5 — if you
-re-created the dashboard rather than reusing the recorded ID, substitute the new IDs.
+Then call `clickstack_save_alert` twice with `mcp/alerts.json`. Its `tileId`/`dashboardId`
+values point at the dashboard from Step 5 — if you re-created the dashboard rather than
+reusing the recorded ID, substitute the new IDs.
 
-**Path B** — `mcp/alerts.json`:
 1. High 5xx Error Rate — fires if 5xx rate > 5% in 5 min
 2. High P95 Latency — fires if P95 > 2000ms in 5 min
-   Note to user: "This alert will not fire until extended log format is configured
-   (combined format has no request_time field)."
+   Note to user: "This alert will not fire until the log format includes $request_time
+   (combined format has no timing field)."
 
-**Path C** — `mcp/otel_gateway_alerts.json`:
-1. High 5xx Error Rate — fires if 5xx rate > 5% in 5 min (direct equivalent of Path B's)
-2. 4xx Client Error Spike — fires if 4xx > 10/min in 5 min
-   Note to user: "Path C has no latency alert — the pipeline captures no request_time field,
-   so Path B's P95 alert has no equivalent here. This 4xx alert stands in its place. Tune the
-   10/min threshold to your normal 404 floor; bot-heavy sites sit well above it at baseline."
-
-Both files also carry a third, **non-implementable** parse-failure entry (`alert_dead_letter`).
+The file also carries a third, **non-implementable** parse-failure entry (`alert_dead_letter`).
 Do not attempt to create it via `clickstack_save_alert` — the dead letter is a local file, not
 a table, so no tile can be built over it. Surface the Prometheus rule in the file to the user
 instead.
@@ -315,27 +218,27 @@ clickstack_get_alert  →  confirm both alerts exist for the chosen path
 ```
 
 If ClickStack MCP is not connected:
-- Output the contents of the path's alert file with instructions for manual creation.
+- Output the contents of `mcp/alerts.json` with instructions for manual creation.
 
 ---
 
 ## Step 7 — Output ingestion config
 
-Based on the path and tool chosen in Step 2. The first three are Path B; the OTel Collector
-gateway is Path C.
+Based on the agent chosen in Step 2. All four write `logs.nginx_access` with the same
+`LogAttributes` keys; never edit a key name in one agent without the others and
+`schema/custom_table.sql`.
 
-**Vector (default, Path B):**
+**Vector (default):**
 - Output the contents of `ingestion/vector.yaml`
 - Fill the CUSTOMIZE `include:` path with the user's log path, then tell them to build
   the secrets file (`python3 common/scripts/write_vector_secrets.py`, install at
   `/etc/vector/clickstack-secrets.json`, mode 600). Vector >= 0.57 does not expand
   `${VAR}`: never put credentials in the config or tell them to `export` them.
 - Optional env vars (read at runtime by VRL): `NGINX_SERVICE_NAME`, `NGINX_SERVICE_HOST`
-- If extended log format: remind them to uncomment the `request_time` line in the
-  VRL transform and add `$request_time` to their nginx `log_format`
-- If JSON format: direct them to the commented JSON variant at the bottom of the file
+- If timing or JSON format: direct them to the commented JSON variants at the bottom of the
+  file (Sub-case A emits `http.server.request.duration`)
 
-**Fluent Bit (Path B):**
+**Fluent Bit:**
 - Output `ingestion/fluent-bit.conf`, `ingestion/parsers.conf`, `ingestion/severity.lua`
 - Tell the user to update the two path placeholders in fluent-bit.conf:
   `Parsers_File` and `script` (absolute paths required), and fill the CUSTOMIZE `Path`
@@ -343,31 +246,23 @@ gateway is Path C.
 - Set env vars: `CLICKHOUSE_HOST`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`; optional
   `NGINX_SERVICE_NAME`, `NGINX_SERVICE_HOST`
 
-**Fluentd (Path B):**
+**Fluentd:**
 - Output `ingestion/fluentd.conf`
 - Remind the user this is for legacy environments; Vector is recommended
 - Set env vars: `CLICKHOUSE_HOST`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`,
   `NGINX_LOG_PATH`, `NGINX_SERVICE_NAME`
 
-**OTel Collector gateway (Path C):**
+**OTel Collector:**
 - Output `ingestion/otel-gateway.yaml`
 - Tell the user to set env vars: `CLICKHOUSE_HOST`, `CLICKHOUSE_USER`,
-  `CLICKHOUSE_PASSWORD`, `NGINX_LOG_PATH`, `NGINX_SERVICE_HOST`
-- Requires `otelcol-contrib` (the contrib distro — the core distro has neither the
-  `clickhouse` exporter nor the `filelog` receiver). Validated against **0.167.0** (re-validated 2026-12-14; originally 0.156.0); the
-  config uses current-generation syntax that older versions reject.
-- The exporter writes to `logs.nginx_otel_logs` over **HTTPS on port 8443** — the same
-  interface `mcp-clickhouse` uses. Confirmed live; the native `tcp://`/`clickhouse://`
-  protocol is not needed.
-- `create_schema: false` is deliberate — the table from Step 3d must already exist. The
-  exporter will fail at startup if it doesn't.
-- The commented-out `geoip` processor near the bottom enables country data if the user has a
-  MaxMind DB (set `GEOIP_DB_PATH`); the Top Countries tile then needs adding back, reading the
-  `geo.*` keys documented inline.
-
-**Do not offer `ingestion/otel-collector.yaml`** — that's the shelved Path A config (OTLP →
-shared `otel_logs`). It stays in the repo for history. Path C's `otel-gateway.yaml` is the
-supported OTel Collector option.
+  `CLICKHOUSE_PASSWORD`, `NGINX_LOG_PATH`; optional `NGINX_SERVICE_NAME`, `NGINX_SERVICE_HOST`
+- Requires `otelcol-contrib` (the core distro has neither the `clickhouse` exporter nor the
+  `file_log` receiver). Validated against **0.167.0** (2026-12-15).
+- The exporter writes over **HTTPS on port 8443**; the native protocol is not needed.
+- `create_schema: false` is deliberate — the table from Step 3 must already exist, or the
+  exporter fails at startup.
+- The commented-out `geoip` processor enables country data with a MaxMind DB
+  (`GEOIP_DB_PATH`); it needs the two key renames documented inline.
 
 ---
 
@@ -381,19 +276,18 @@ Tell the user:
    - Vector: `vector --config /path/to/vector.yaml`
    - Fluent Bit: `fluent-bit -c /path/to/fluent-bit.conf --parser /path/to/parsers.conf`
    - Fluentd: `fluentd -c /path/to/fluentd.conf`
-   - OTel Collector gateway (Path C): `otelcol-contrib --config /path/to/otel-gateway.yaml`
+   - OTel Collector: `otelcol-contrib --config /path/to/otel-gateway.yaml`
 4. Wait 60–90 seconds for the first batch to flush.
-5. Verify data is flowing — substitute the chosen path's table:
+5. Verify data is flowing:
    ```sql
-   SELECT count(), max(Timestamp) FROM logs.nginx_access;      -- Path B
-   SELECT count(), max(Timestamp) FROM logs.nginx_otel_logs;   -- Path C
+   SELECT count(), max(Timestamp), countIf(status = 0) AS unparsed_status
+   FROM logs.nginx_access;
    ```
+   `unparsed_status` must be 0 — a non-zero value means an agent is not emitting
+   `http.response.status_code` into `LogAttributes`.
 6. Run the validation queries in `test/validate.sql` via `run_query` to confirm
-   all dashboard tiles have data. These are written against Path B's typed columns — on
-   Path C, translate each to `LogAttributes['...']` with explicit casts (the
-   `otel_gateway_dashboard.json` tile SQL is the working reference for how each field maps).
-7. Open the path's dashboard in HyperDX ("Nginx Overview" for Path B, "Nginx Overview (OTel
-   Gateway)" for Path C) and confirm tiles are populated.
+   all dashboard tiles have data.
+7. Open "Nginx Overview" in HyperDX and confirm tiles are populated.
 8. If the Step 4 source was registered, open the HyperDX **Search** tab and confirm
    nginx logs appear there too — this is a separate check from #7, since Search and
    the dashboard use different query paths. If Step 4 was deferred, Search will be
@@ -404,29 +298,20 @@ Tell the user:
 
 ## Fallback behaviour
 
-In every fallback below, "the path's files" means the Path B set or the Path C set per the
-Step 2 answer — see the file table below for which is which.
-
 ### ClickStack MCP not connected
 - Steps 4–6 are skipped.
-- Output the path's dashboard and alert files with manual creation instructions
-  (`mcp/dashboard.json` + `mcp/alerts.json` for Path B; `mcp/otel_gateway_dashboard.json` +
-  `mcp/otel_gateway_alerts.json` for Path C).
+- Output `mcp/dashboard.json` + `mcp/alerts.json` with manual creation instructions.
 - All other steps proceed normally.
 
 ### mcp-clickhouse write access denied
 - Step 3 is skipped.
-- Output the path's schema files with instructions: "Execute these SQL files in your
-  ClickHouse Cloud console SQL editor." Path B: `schema/custom_table.sql` +
-  `schema/rollup_mvs.sql`. Path C: `schema/otel_gateway_table.sql` +
-  `schema/otel_gateway_rollup_mvs.sql`.
-- Continue with Steps 4–8 as normal.
-- On Path C, stress that the table must exist **before** the collector starts —
-  `create_schema: false` means the exporter won't create it and will fail at startup.
+- Output the schema files with instructions: "Execute these SQL files in your ClickHouse
+  Cloud console SQL editor, in this order": `common/schema/otel_logs_base.sql` (with
+  `__TABLE__` → `nginx_access`), `schema/custom_table.sql`, `schema/rollup_mvs.sql`.
+- Continue with Steps 4–8 as normal. The table must exist **before** any agent starts.
 
 ### Neither MCP connected
-- Output all of the path's files: schema DDL, MV DDL, dashboard, alerts, and the chosen
-  ingestion config.
+- Output all files: schema DDL, MV DDL, dashboard, alerts, and the chosen ingestion config.
 - Provide a numbered manual checklist covering all steps.
 - Remind the user to run the `clickstack-setup` skill after connecting the MCPs.
 
@@ -434,40 +319,18 @@ Step 2 answer — see the file table below for which is which.
 
 ## Quick reference — files in this skill
 
-### Path B — typed `logs.nginx_access` table (default)
-
 | File | Purpose |
 |------|---------|
-| `schema/custom_table.sql` | `logs.nginx_access` table + dead letter table DDL |
-| `schema/rollup_mvs.sql` | 6 MVs: 2 metadata + 4 analytical |
+| `common/schema/otel_logs_base.sql` | Canonical ClickStack `otel_logs` DDL (`__TABLE__` → `nginx_access`) |
+| `schema/custom_table.sql` | Typed MATERIALIZED columns + indexes; documents the `LogAttributes` keys |
+| `schema/rollup_mvs.sql` | 6 MVs: 2 metadata (kv/key rollup) + 4 analytical |
 | `ingestion/vector.yaml` | Vector pipeline (recommended) |
+| `ingestion/otel-gateway.yaml` | OTel Collector → `clickhouse` exporter |
 | `ingestion/fluent-bit.conf` | Fluent Bit pipeline |
 | `ingestion/parsers.conf` | Fluent Bit nginx combined parser |
-| `ingestion/severity.lua` | Fluent Bit Lua enrichment filter |
+| `ingestion/severity.lua` | Fluent Bit Lua filter: builds `LogAttributes`, severity |
 | `ingestion/fluentd.conf` | Fluentd pipeline (legacy) |
 | `mcp/dashboard.json` | 20-tile "Nginx Overview" dashboard |
 | `mcp/alerts.json` | 2 threshold alerts (5xx rate, P95 latency) |
-
-### Path C — OTel-shaped `logs.nginx_otel_logs` table
-
-| File | Purpose |
-|------|---------|
-| `schema/otel_gateway_table.sql` | `logs.nginx_otel_logs` — the exporter's fixed 15 columns |
-| `schema/otel_gateway_rollup_mvs.sql` | 3 map-based analytical MVs (no latency rollup) |
-| `ingestion/otel-gateway.yaml` | OTel Collector gateway → `clickhouse` exporter |
-| `mcp/otel_gateway_dashboard.json` | 18-tile "Nginx Overview (OTel Gateway)" dashboard |
-| `mcp/otel_gateway_alerts.json` | 2 threshold alerts (5xx rate, 4xx spike) |
-
-### Shared
-
-| File | Purpose |
-|------|---------|
 | `test/sample_access.log` | 20 realistic test log lines |
-| `test/validate.sql` | One SQL query per dashboard tile (Path B column names) |
-
-### Shelved — Path A, kept for history, not offered to users
-
-| File | Purpose |
-|------|---------|
-| `ingestion/otel-collector.yaml` | OTLP → shared `otel_logs` table |
-| `schema/otel_materialized_cols.sql` | Materialized columns on shared `otel_logs` |
+| `test/validate.sql` | One SQL query per dashboard tile |

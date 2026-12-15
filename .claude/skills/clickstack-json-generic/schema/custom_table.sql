@@ -90,6 +90,14 @@ CREATE TABLE IF NOT EXISTS logs.json_generic
     -- LogAttributes.upstreams.trac-backend.peers (arrays of objects also work,
     -- returned as Array(JSON) — see test/validate.sql for examples).
     -- -------------------------------------------------------------------------
+    --
+    -- CUSTOMIZE (SKILL.md Step 3): type hints for detected ID fields go inside
+    -- the parentheses, e.g.
+    --   JSON(max_dynamic_paths = 128, request_id String, tenant_id LowCardinality(String),
+    --        user_id String, client_ip String, trace_id String)
+    -- A hinted path is a real typed sub-column outside the 128 dynamic-path budget,
+    -- so joins and IOC lookups on it don't depend on dynamic-path placement.
+    -- -------------------------------------------------------------------------
     LogAttributes           JSON(max_dynamic_paths = 128)   CODEC(ZSTD(1)),
 
     -- -------------------------------------------------------------------------

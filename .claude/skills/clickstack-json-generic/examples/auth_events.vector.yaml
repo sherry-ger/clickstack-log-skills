@@ -1,0 +1,200 @@
+# =============================================================================
+# examples/auth_events.vector.yaml — json-generic wizard output for logs.auth_events
+# Source shape: SSO / identity-provider auth events (NDJSON) (see examples/auth_events.sample.ndjson).
+# Generated from ingestion/vector.yaml with json_generic -> auth_events and the
+# Step 3 mapping filled in. The table must exist with the type hints in
+# examples/auth_events.table.sql.
+# =============================================================================
+# =============================================================================
+# vector.yaml — Generic NDJSON log ingestion for ClickStack (Path B)
+# =============================================================================
+#
+# THIS FILE IS A TEMPLATE, not a fixed config like nginx/apache/syslog's.
+# It's written against sample_logs/nginx_json_logs.txt's concrete shape:
+#   {"time": "17/May/2015:08:05:32 +0000", "remote_ip": "93.180.71.3",
+#    "remote_user": "-", "request": "GET /downloads/product_1 HTTP/1.1",
+#    "response": 304, "bytes": 0, "referrer": "-", "agent": "..."}
+# The lines marked "CUSTOMIZE" below are exactly what changes per deployment —
+# see SKILL.md's detection wizard for how those field names get decided from
+# YOUR actual sample data before this file is finalized and deployed.
+#
+# Install Vector:
+#   curl --proto '=https' --tlsv1.2 -sSf https://sh.vector.dev | bash
+#
+# Run:
+#   vector --config .claude/skills/clickstack-json-generic/ingestion/vector.yaml
+#
+# Test against the reference sample:
+#   JSON_LOG_PATH=sample_logs/nginx_json_logs.txt \
+#   vector --config .claude/skills/clickstack-json-generic/ingestion/vector.yaml
+#
+# Credentials come from a Vector `file` secrets backend (the `secret:` block
+# below), referenced as SECRET[clickhouse.host|user|password]. Vector 0.57+
+# refuses ${VAR} interpolation unless started with a --dangerously-* flag, and
+# env vars are readable via /proc/<pid>/environ. Build the file from the .env
+# that clickstack-setup wrote, then install it on the Vector host with mode 600,
+# readable only by the user Vector runs as:
+#   python3 common/scripts/write_vector_secrets.py --out clickstack-secrets.json
+#   sudo install -m 600 -o vector clickstack-secrets.json /etc/vector/
+# It holds host (e.g. abc123.us-east-1.aws.clickhouse.cloud), user
+# (clickstack_ingest, insert-only; never `default`) and password.
+#
+# Log path: edit `include:` below (CUSTOMIZE). Default /var/log/app/app.log.
+#
+# Optional environment variables (read at runtime by VRL get_env_var(), so the
+# value is data, never spliced into config or VRL source):
+#   JSON_SERVICE_NAME     default: "" — generic JSON rarely self-identifies a
+#                          service reliably; set this per deployment, same
+#                          pattern as nginx/apache's *_SERVICE_NAME env vars.
+#
+# LIVE-VALIDATED on Vector 0.64.0 (2026-12-14, prompt_plan.md I4): ran as clickstack_ingest,
+# 14 lines of sample_logs/nginx_json_logs.txt landed with LogAttributes intact,
+# and a non-JSON line went to the dead-letter file. Field-name
+# CUSTOMIZE points below match the reference sample; adapt before deploying
+# against your own data.
+# =============================================================================
+
+data_dir: "/var/lib/vector/auth_events"   # per pipeline: several Vector instances on one host must not share it
+
+# Credentials (see header). Change `path` if you install the file elsewhere.
+secret:
+  clickhouse:
+    type: "file"
+    path: "/etc/vector/clickstack-secrets.json"
+
+api:
+  enabled: true
+  address: "127.0.0.1:8692"   # unique per instance on a host
+
+# -----------------------------------------------------------------------------
+# SOURCE: tail the NDJSON log file.
+# -----------------------------------------------------------------------------
+sources:
+  json_logs:
+    type: file
+    include:
+      - "/var/log/sso/auth.log"   # CUSTOMIZE: your log path
+    read_from: "beginning"
+    fingerprint:
+      strategy: "checksum"
+
+# -----------------------------------------------------------------------------
+# TRANSFORM: parse, map detected fields, derive defaults.
+# -----------------------------------------------------------------------------
+transforms:
+  parse:
+    type: remap
+    inputs: ["json_logs"]
+    # Aborted events (abort in VRL) go to parse.dropped, not to ClickHouse:
+    # drop_on_abort removes them from the main output and reroute_dropped
+    # sends them to the .dropped port. drop_on_abort: false alone would pass
+    # the unparsed event straight through to the sink.
+    drop_on_abort: true
+    reroute_dropped: true
+    source: |
+      # 1. Preserve the original line BEFORE any modification.
+      .Body = string!(.message)
+
+      # 2. Parse the JSON line. On failure, route to the dead letter sink —
+      #    same pattern as nginx/apache's parse-failure handling.
+      parsed, err = parse_json(.message)
+      if err != null {
+        log("json-generic parse error: " + string!(err), level: "warn")
+        abort
+      }
+
+      # ---- Wizard output (SKILL.md Step 3) for: SSO / identity-provider auth events (NDJSON) ----
+      # 3. Timestamp: "timestamp", RFC 3339 with milliseconds and Z.
+      .Timestamp = parse_timestamp(string(parsed.timestamp) ?? "", format: "%+") ?? now()
+
+      # 4. Severity: "level" (debug/info/warn/error/fatal, any case).
+      #    Scale per common/COMMON.md §4: FATAL 21, ERROR 17, WARN 13, INFO 9, DEBUG 5.
+      lvl = upcase(string(parsed.level) ?? "info")
+      if lvl == "WARNING" { lvl = "WARN" }
+      if lvl == "CRITICAL" { lvl = "FATAL" }
+      .SeverityNumber = if lvl == "FATAL" { 21 } else if lvl == "ERROR" { 17 } else if lvl == "WARN" { 13 } else if lvl == "DEBUG" { 5 } else { 9 }
+      .SeverityText = if .SeverityNumber == 9 { "INFO" } else { lvl }
+
+      # 5. ServiceName: "service" (sso); env var fallback.
+      .ServiceName = string(parsed.service) ?? get_env_var("JSON_SERVICE_NAME") ?? ""
+
+      # 6. No trace fields in SSO events: leave trace context empty.
+      .TraceId = ""
+      .SpanId = ""
+      .TraceFlags = 0
+
+      # 7. Store the FULL parsed object in LogAttributes, including fields
+      #    already extracted above (Timestamp/Severity/ServiceName) —
+      #    accepting minor duplication rather than deleting keys post-parse.
+      #    See schema/custom_table.sql header for why.
+      .LogAttributes = parsed
+
+      # 8. Cleanup.
+      del(.message)
+      del(.source_type)
+      del(.file)
+
+  dead_letter_format:
+    type: remap
+    inputs: ["parse.dropped"]
+    source: |
+      body = string(.Body) ?? string!(.message)
+      . = { "timestamp": now(), "body": body }
+
+  parse_error_counter:
+    type: log_to_metric
+    inputs: ["parse.dropped"]
+    metrics:
+      - type: counter
+        field: message   # dropped events are the original input; .message always exists
+        name: auth_events_parse_errors_total
+        namespace: clickstack
+
+# -----------------------------------------------------------------------------
+# SINK: ClickHouse Cloud — successful events
+# -----------------------------------------------------------------------------
+sinks:
+  clickhouse_cloud:
+    type: clickhouse
+    inputs: ["parse"]
+    endpoint: "https://SECRET[clickhouse.host]:8443"
+    database: "logs"
+    table: "auth_events"
+    skip_unknown_fields: true
+    date_time_best_effort: true
+    compression: "gzip"
+
+    auth:
+      strategy: "basic"
+      user: "SECRET[clickhouse.user]"
+      password: "SECRET[clickhouse.password]"
+
+    batch:
+      max_bytes: 10485760
+      timeout_secs: 5
+
+    buffer:
+      type: "disk"
+      max_size: 1073741824
+      when_full: "block"
+
+    request:
+      concurrency: "adaptive"
+
+  dead_letter_file:
+    type: file
+    inputs: ["dead_letter_format"]
+    path: "/var/log/vector/auth_events_dead_letter_%Y-%m-%d.log"
+    encoding:
+      codec: json
+
+  # ---------------------------------------------------------------------------
+  # SINK: Prometheus endpoint for clickstack_auth_events_parse_errors_total.
+  # log_to_metric output needs a sink of its own: without one Vector warns
+  # "has no consumers" and the counter goes nowhere. Loopback only.
+  # ---------------------------------------------------------------------------
+  parse_error_metrics:
+    type: prometheus_exporter
+    inputs: ["parse_error_counter"]
+    address: "127.0.0.1:9602"   # unique per instance on a host
+

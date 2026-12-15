@@ -15,13 +15,17 @@ in intent, not yet proven.
 ## How this is different from nginx/apache/syslog
 
 Those skills ship a fixed schema for one known log format, hand-typed per
-field. This skill ships **one fixed generic table** (`logs.json_generic`)
-whose only domain-specific column is `LogAttributes JSON` — the entire parsed
-log object, auto-split into typed sub-columns by ClickHouse. The "dynamic"
-part isn't the schema (it never changes); it's `SKILL.md`'s detection wizard,
-which inspects a real sample line and decides which field maps to Timestamp/
-Severity/ServiceName/trace-context before generating a customized ingestion
-config. See `SKILL.md` for the full wizard.
+field. This skill ships **one generic table schema**, created once per JSON source
+under a name you pick (`logs.json_generic` by default; e.g. `logs.app_logs` for API
+logs and `logs.auth_events` for SSO events). Its only domain-specific column is
+`LogAttributes JSON`: the entire parsed log object, auto-split into typed
+sub-columns by ClickHouse. The "dynamic" part is `SKILL.md`'s detection wizard. It
+inspects a real sample line, decides which field maps to Timestamp, Severity,
+ServiceName and trace context, proposes **type hints** for ID fields (request,
+tenant, user, session, client IP) so they're real columns for joins and lookups,
+then generates a customized ingestion config. Every object name is derived from the
+table name, so one skill serves many sources. See `SKILL.md` for the full wizard and
+`examples/` for two worked mappings.
 
 ---
 

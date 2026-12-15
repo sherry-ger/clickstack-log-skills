@@ -121,7 +121,9 @@ transforms:
       # 6. CUSTOMIZE (optional) — trace correlation. Only set if your logs
       #    include a trace/span ID (common field names: trace_id, traceId,
       #    "trace.id", dd.trace_id for Datadog-instrumented apps). Left empty
-      #    by default since the reference sample has none.
+      #    by default since the reference sample has none. If present:
+      #      .TraceId = string(parsed.trace_id) ?? ""
+      #      .SpanId = string(parsed.span_id) ?? ""
       .TraceId = ""
       .SpanId = ""
       .TraceFlags = 0

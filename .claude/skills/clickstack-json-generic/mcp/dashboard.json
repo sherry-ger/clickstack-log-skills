@@ -2,7 +2,7 @@
   "_final": true,
   "_note": "FINALIZED against the real clickstack_save_dashboard schema (Task D3, 2026-07-08). Created live as dashboard id 6a4ee00273fd79008bd2dc46 ('JSON Generic Overview'). LIVE BUG FOUND AND FIXED: the draft's 6 tiles had no dedicated 'Error Rate %' scalar tile — mcp/alerts.json's draft pointed the alert at 'Events by Severity' (a multi-series stacked_bar with fatal/error/warn/info/debug columns, no percentage semantics), which is not a valid alert target the way nginx/apache/syslog's number-tile alerts are. Added a real 'Error Rate %' number tile (7 tiles total now) and repointed the alert at it. All 7 tiles verified with clickstack_query_tile against real test data (50 rows: 30 nginx-log-shaped INFO events + 20 ERROR/FATAL events) — 'Top Attribute Paths' correctly discovered all 11 distinct fields across BOTH JSON shapes in the same generic table, proving the core design works.",
   "_hyperdx_limitations": [
-    "logs.json_generic and its rollups are NOT registered ClickStack sources (see setup/data_source_registration.md), so every tile here is a raw-SQL tile (configType: \"sql\") using connectionId, not a builder tile.",
+    "Every tile here is a raw-SQL tile (configType: \"sql\") using connectionId, so it also works on the rollup tables, which are not registered sources. The base table itself is registered in SKILL.md Step 5 for Search.",
     "Real displayType enum for SQL tiles is only line | stacked_bar | table | number | pie — no 'search'. 'Recent Logs' uses table.",
     "'Events by Severity' will show a single flat 'INFO' bar for any deployment that didn't map a real severity field during ingestion setup (see ingestion configs' CUSTOMIZE points) — that's expected, not a bug."
   ],

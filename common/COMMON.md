@@ -41,14 +41,21 @@ conventions below are retained for institutional memory only. See `spec.md` §2 
 | `Body` | `String CODEC(ZSTD(1))` | **Required.** Raw original log line. Full-text indexed (see §5). |
 | `LogAttributes` | `Map(LowCardinality(String), String) CODEC(ZSTD(1))` | Dynamic/overflow attributes. |
 
-**OTel-native tables (`otel_logs`) also include:**
-| Column | Type |
-|--------|------|
-| `TraceId` | `String CODEC(ZSTD(1))` |
-| `SpanId` | `String CODEC(ZSTD(1))` |
-| `TraceFlags` | `UInt8` |
-| `ResourceAttributes` | `Map(LowCardinality(String), String) CODEC(ZSTD(1))` |
-| `ScopeAttributes` | `Map(LowCardinality(String), String) CODEC(ZSTD(1))` |
+**Trace context columns: which tables carry them** (checked against `system.columns`, 2026-12-15):
+
+| Column | Type | Tables |
+|--------|------|--------|
+| `TraceId` | `String CODEC(ZSTD(1))` | HTTP and app tables: `nginx_access`, `apache_access`, every json-generic table (`json_generic`, `app_logs`, `auth_events`, ...), and the OTel tables (`*_otel_logs`) |
+| `SpanId` | `String CODEC(ZSTD(1))` | same as `TraceId` |
+| `TraceFlags` | `UInt8` | same as `TraceId` |
+| `ResourceAttributes` | `Map(LowCardinality(String), String) CODEC(ZSTD(1))` | OTel tables only (`*_otel_logs`) |
+| `ScopeAttributes` | `Map(LowCardinality(String), String) CODEC(ZSTD(1))` | ClickStack's own `otel_logs` only |
+
+**`logs.syslog` deliberately has no `TraceId`/`SpanId`.** Syslog never carries trace context,
+so an always-empty column would only add noise. Syslog rows correlate with other sources by
+host, IP and user, not by trace. On HTTP tables the columns are empty unless the access-log
+format includes a trace header; on json-generic tables they're populated when the wizard maps
+a trace field (SKILL.md Step 3).
 
 ---
 

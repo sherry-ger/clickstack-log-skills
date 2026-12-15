@@ -28,14 +28,15 @@
 # Optional environment variables (read at runtime by VRL get_env_var(), so the
 # value is data, never spliced into config or VRL source):
 #   NGINX_SERVICE_NAME   default: nginx  (ServiceName column in HyperDX)
-#   NGINX_SERVICE_HOST   default: ""     (http_host when Host header not in log)
+#   NGINX_SERVICE_HOST   default: ""     (LogAttributes server.address → http_host
+#                                         column; combined format has no Host header)
 #
 # Log format handled: nginx combined (default)
 #   $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent
 #   "$http_referer" "$http_user_agent"
 #
-# For extended format with $request_time and $upstream_response_time, see the
-# comments in the transform below.
+# For $request_time / $upstream_response_time (latency tiles), use nginx JSON
+# log format Sub-case A at the bottom of this file — combined format has no timing.
 #
 # For nginx JSON log format, see the commented variant at the bottom of this file.
 # =============================================================================
@@ -106,65 +107,47 @@ transforms:
       #    sent to a plain-HTTP port) leaves method/uri/version empty instead of
       #    failing the whole event.
       req = parse_regex(string(del(.request)) ?? "", r'^(?P<method>\S+) (?P<path>\S+)(?: (?P<protocol>\S+))?$') ?? {}
-      .method   = req.method
-      .path     = req.path
-      .protocol = req.protocol
-      .remote_addr      = del(.client)       # parse_nginx_log puts $remote_addr in .client; ClickHouse coerces to IPv4
-      del(.host)                           # the file source's own hostname — not the client
-      .remote_user      = string(del(.user)) ?? ""
-      .request_method   = string(del(.method)) ?? ""
-      .request_uri      = string(del(.path)) ?? ""
-      .http_version     = string(del(.protocol)) ?? ""
-      .body_bytes_sent  = int(del(.size)) ?? 0
-      .http_referer     = string(del(.referer)) ?? ""
-      if .http_referer == "-" { .http_referer = "" }   # "-" = no referer; same as Fluent Bit/Fluentd
-      .http_user_agent  = string(del(.agent)) ?? ""
-      .Timestamp        = del(.timestamp)    # Vector timestamp type; serialized as ISO 8601
+      del(.host)                           # the file source's own hostname, not the client
+      status = int(del(.status)) ?? 0
+      user = string(del(.user)) ?? ""
+      if user == "-" { user = "" }
+      referer = string(del(.referer)) ?? ""
+      if referer == "-" { referer = "" }     # "-" = no referer; same rule in every agent
 
-      # 4. Fields not present in combined format — default to 0.
-      #
-      #    EXTENDED FORMAT: if your nginx log_format includes $request_time, change to:
-      #      .request_time = to_float(.request_time) ?? 0.0
-      #    and add `request_time $request_time` to your nginx log_format directive.
-      #
-      #    Similarly for upstream_response_time ($upstream_response_time):
-      #      .upstream_response_time = to_float(.upstream_response_time) ?? 0.0
-      .request_time           = 0.0
-      .upstream_response_time = 0.0
+      # 4. Every parsed field goes into LogAttributes under its OTel semantic-convention
+      #    key. The typed columns (status, request_uri, remote_addr, ...) are
+      #    MATERIALIZED from these keys in schema/custom_table.sql, which also lists
+      #    the key set every agent must emit. Values are strings. Never send the
+      #    typed columns themselves — ClickHouse computes them.
+      .LogAttributes = {
+        "client.address":              string(del(.client)) ?? "",
+        "user.name":                   user,
+        "http.request.method":         string(req.method) ?? "",
+        "url.path":                    string(req.path) ?? "",
+        "http.version":                string(req.protocol) ?? "",
+        "http.response.status_code":   to_string(status),
+        "http.response.body.size":     to_string(int(del(.size)) ?? 0),
+        "http.request.header.referer": referer,
+        "user_agent.original":         string(del(.agent)) ?? "",
+        "server.address":              get_env_var("NGINX_SERVICE_HOST") ?? ""
+      }
 
-      # 5. http_host: the virtual host serving the request.
-      #    Combined format doesn't include the Host header. Options:
-      #      a) Set a static value via NGINX_SERVICE_HOST env var (single-vhost deployments).
-      #      b) Add $host to your log_format and parse it here.
-      #      c) Leave empty — HyperDX will group all traffic under a blank host.
-      .http_host = get_env_var("NGINX_SERVICE_HOST") ?? ""
-
-      # 6. Service identity — shown in HyperDX service grouping.
+      # 5. Core OTel columns. Severity is derived from status (nginx has no level).
+      .Timestamp   = del(.timestamp)       # Vector timestamp type; serialized as ISO 8601
       .ServiceName = get_env_var("NGINX_SERVICE_NAME") ?? "nginx"
-
-      # 7. Severity derived from HTTP status code.
-      #    Aligns with OTel severity numbers (see common/COMMON.md §4).
-      .status = int(.status) ?? 0
-      .SeverityText   = if .status >= 500 { "ERROR" }
-        else if .status >= 400 { "WARN" }
+      .SeverityText   = if status >= 500 { "ERROR" }
+        else if status >= 400 { "WARN" }
         else { "INFO" }
-      .SeverityNumber = if .status >= 500 { 17 }
-        else if .status >= 400 { 13 }
+      .SeverityNumber = if status >= 500 { 17 }
+        else if status >= 400 { 13 }
         else { 9 }
-
-      # 8. Trace context — empty defaults.
-      #    Populate if nginx emits $opentelemetry_trace_id / $opentelemetry_span_id
-      #    via the nginx OpenTelemetry module.
       .TraceId    = ""
       .SpanId     = ""
       .TraceFlags = 0
 
-      # 9. Overflow attributes map — add any extra parsed fields here if needed.
-      .LogAttributes = {}
-
-      # 10. Remove Vector-internal fields not in the ClickHouse schema.
-      #     skip_unknown_fields=true on the sink would also discard these,
-      #     but explicit deletion keeps the event payload small.
+      # 6. Remove Vector-internal fields not in the ClickHouse schema.
+      #    skip_unknown_fields=true on the sink would also discard these,
+      #    but explicit deletion keeps the event payload small.
       del(.message)
       del(.source_type)
       del(.file)
@@ -180,34 +163,32 @@ transforms:
 #              (or /path/to/GeoIP2-City.mmdb for commercial)
 #
 # When enabled:
-#   1. Uncomment geoip_enrich and geoip_flatten below.
-#   2. Change the clickhouse_cloud sink inputs from ["parse"] to ["geoip_flatten"].
-#   3. Ensure country_code/country_name/city_name/latitude/longitude columns exist
-#      in logs.nginx_access (they are in custom_table.sql by default).
+#   1. Uncomment the enrichment_tables block (top level, next to sources:) and
+#      the geoip_enrich transform below.
+#   2. Change the clickhouse_cloud sink inputs from ["parse"] to ["geoip_enrich"].
+#   The geo.* keys feed the country_code/country_name/city_name/latitude/longitude
+#   MATERIALIZED columns in custom_table.sql — no schema change needed.
 #
 # Why ingest-time vs query-time (ClickHouse dictionary):
 #   Ingest-time: zero query cost, works with any .mmdb, no ClickHouse maintenance.
 #   Query-time:  enriches historical data after the fact (see common/enrichment/geoip.sql).
 # -----------------------------------------------------------------------------
 #
-# geoip_enrich:
-#   type: geoip
-#   inputs: ["parse"]
-#   database: "/path/to/GeoLite2-City.mmdb"   # CUSTOMIZE
-#   source: "remote_addr"          # field containing the IPv4 address string
-#   target: "geoip"                # output fields land under .geoip.*
+# enrichment_tables:              # top-level key, not under transforms:
+#   geoip_city:
+#     type: geoip
+#     path: "/path/to/GeoLite2-City.mmdb"   # CUSTOMIZE
 #
-# # Flatten .geoip.* into top-level schema column names and drop the nested object.
-# geoip_flatten:
+# geoip_enrich:
 #   type: remap
-#   inputs: ["geoip_enrich"]
+#   inputs: ["parse"]
 #   source: |
-#     .country_code = string(.geoip.country_code) ?? ""
-#     .country_name = string(.geoip.country_name) ?? ""
-#     .city_name    = string(.geoip.city_name) ?? ""
-#     .latitude     = to_float(.geoip.latitude) ?? 0.0
-#     .longitude    = to_float(.geoip.longitude) ?? 0.0
-#     del(.geoip)
+#     geo = get_enrichment_table_record("geoip_city", {"ip": .LogAttributes."client.address"}) ?? {}
+#     .LogAttributes."geo.country.iso_code" = string(geo.country_code) ?? ""
+#     .LogAttributes."geo.country.name"     = string(geo.country_name) ?? ""
+#     .LogAttributes."geo.locality.name"    = string(geo.city_name) ?? ""
+#     .LogAttributes."geo.location.lat"     = to_string(geo.latitude) ?? ""
+#     .LogAttributes."geo.location.lon"     = to_string(geo.longitude) ?? ""
 
 # -----------------------------------------------------------------------------
 # TRANSFORM: dead letter cleanup
@@ -244,7 +225,7 @@ transforms:
 sinks:
   clickhouse_cloud:
     type: clickhouse
-    inputs: ["parse"]   # change to ["geoip_flatten"] when GeoIP enrichment is enabled
+    inputs: ["parse"]   # change to ["geoip_enrich"] when GeoIP enrichment is enabled
     endpoint: "https://SECRET[clickhouse.host]:8443"
     database: "logs"
     table: "nginx_access"
@@ -345,23 +326,30 @@ sinks:
 #     source: |
 #       .Body = string!(.message)
 #       parsed = parse_json!(.message)
-#       .remote_addr            = parsed.remote_addr ?? ""
-#       .remote_user            = parsed.remote_user ?? ""
-#       .request_method         = parsed.method ?? ""        # direct — no splitting
-#       .request_uri            = parsed.uri ?? ""
-#       .http_version           = parsed.version ?? ""
-#       .status                 = to_int(parsed.status) ?? 0
-#       .body_bytes_sent        = to_int(parsed.bytes) ?? 0
-#       .http_referer           = parsed.referer ?? ""
-#       .http_user_agent        = parsed.user_agent ?? ""
-#       .request_time           = to_float(parsed.request_time) ?? 0.0
-#       .upstream_response_time = to_float(parsed.upstream_time) ?? 0.0
-#       .http_host              = parsed.host ?? ""
+#       user = string(parsed.remote_user) ?? ""
+#       if user == "-" { user = "" }       # "-" means empty, same rule as every agent
+#       ref = string(parsed.referer) ?? ""
+#       if ref == "-" { ref = "" }
+#       status = to_int(parsed.status) ?? 0
+#       .LogAttributes = {
+#         "client.address":               string(parsed.remote_addr) ?? "",
+#         "user.name":                    user,
+#         "http.request.method":          string(parsed.method) ?? "",   # direct — no splitting
+#         "url.path":                     string(parsed.uri) ?? "",
+#         "http.version":                 string(parsed.version) ?? "",
+#         "http.response.status_code":    to_string(status),
+#         "http.response.body.size":      to_string(to_int(parsed.bytes) ?? 0),
+#         "http.request.header.referer":  ref,
+#         "user_agent.original":          string(parsed.user_agent) ?? "",
+#         "server.address":               string(parsed.host) ?? "",
+#         "http.server.request.duration": to_string(to_float(parsed.request_time) ?? 0.0),  # seconds
+#         "nginx.upstream.response_time": to_string(to_float(parsed.upstream_time) ?? 0.0)
+#       }
 #       .Timestamp              = parse_timestamp!(parsed.time, "%Y-%m-%dT%H:%M:%S%z")
 #       .ServiceName    = get_env_var("NGINX_SERVICE_NAME") ?? "nginx"
-#       .SeverityText   = if .status >= 500 { "ERROR" } else if .status >= 400 { "WARN" } else { "INFO" }
-#       .SeverityNumber = if .status >= 500 { 17 } else if .status >= 400 { 13 } else { 9 }
-#       .TraceId = ""; .SpanId = ""; .TraceFlags = 0; .LogAttributes = {}
+#       .SeverityText   = if status >= 500 { "ERROR" } else if status >= 400 { "WARN" } else { "INFO" }
+#       .SeverityNumber = if status >= 500 { 17 } else if status >= 400 { 13 } else { 9 }
+#       .TraceId = ""; .SpanId = ""; .TraceFlags = 0
 #       del(.message); del(.source_type); del(.file)
 #
 # -----------------------------------------------------------------------------
@@ -379,21 +367,27 @@ sinks:
 #       parsed = parse_json!(.message)
 #       # Split "GET /path HTTP/1.1" into parts[0], parts[1], parts[2]
 #       parts = split(parsed.request ?? "", " ")
-#       .request_method  = get(parts, [0]) ?? ""
-#       .request_uri     = get(parts, [1]) ?? ""
-#       .http_version    = get(parts, [2]) ?? ""
-#       .remote_addr     = parsed.remote_ip ?? ""
-#       .remote_user     = parsed.remote_user ?? ""
-#       .status          = to_int(parsed.response) ?? 0
-#       .body_bytes_sent = to_int(parsed.bytes) ?? 0
-#       .http_referer    = parsed.referrer ?? ""
-#       .http_user_agent = parsed.agent ?? ""
-#       .request_time    = 0.0   # not in this format; add if your format includes it
-#       .upstream_response_time = 0.0
-#       .http_host       = get_env_var("NGINX_SERVICE_HOST") ?? ""
+#       user = string(parsed.remote_user) ?? ""
+#       if user == "-" { user = "" }       # "-" means empty, same rule as every agent
+#       ref = string(parsed.referrer) ?? ""
+#       if ref == "-" { ref = "" }
+#       status = to_int(parsed.response) ?? 0
+#       .LogAttributes = {
+#         "client.address":              string(parsed.remote_ip) ?? "",
+#         "user.name":                   user,
+#         "http.request.method":         get(parts, [0]) ?? "",
+#         "url.path":                    get(parts, [1]) ?? "",
+#         "http.version":                get(parts, [2]) ?? "",
+#         "http.response.status_code":   to_string(status),
+#         "http.response.body.size":     to_string(to_int(parsed.bytes) ?? 0),
+#         "http.request.header.referer": ref,
+#         "user_agent.original":         string(parsed.agent) ?? "",
+#         "server.address":              get_env_var("NGINX_SERVICE_HOST") ?? ""
+#         # no request_time in this format; add "http.server.request.duration" if yours has it
+#       }
 #       .Timestamp       = parse_timestamp!(parsed.time, "%d/%b/%Y:%H:%M:%S %z")
 #       .ServiceName    = get_env_var("NGINX_SERVICE_NAME") ?? "nginx"
-#       .SeverityText   = if .status >= 500 { "ERROR" } else if .status >= 400 { "WARN" } else { "INFO" }
-#       .SeverityNumber = if .status >= 500 { 17 } else if .status >= 400 { 13 } else { 9 }
-#       .TraceId = ""; .SpanId = ""; .TraceFlags = 0; .LogAttributes = {}
+#       .SeverityText   = if status >= 500 { "ERROR" } else if status >= 400 { "WARN" } else { "INFO" }
+#       .SeverityNumber = if status >= 500 { 17 } else if status >= 400 { 13 } else { 9 }
+#       .TraceId = ""; .SpanId = ""; .TraceFlags = 0
 #       del(.message); del(.source_type); del(.file)
