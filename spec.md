@@ -512,3 +512,158 @@ SSH auth log lines are standard syslog messages emitted by `sshd`. They land in 
 7. **`auditd` — out of scope for initial release:** `auditd` emits kernel-level structured `key=value` records (`syscall`, `auid`, `comm`, `exe`) that require a dedicated parser (e.g., `go-audit`, `laurel`) before ingestion. Its primary value is event correlation across record types (login → file access → privilege escalation), which is SIEM territory rather than general observability. Planned as Phase 6 / Task E1 when the security use case is explicitly targeted. SSH auth monitoring (Phase 2, via syslog) covers the most common operational security need without entering SIEM scope.
 
 8. **No webhook-creation API (product gap, not a skill limitation):** Confirmed on both surfaces — the MCP exposes `clickstack_get_webhook` (list only) and the REST API (https://clickhouse.com/docs/clickstack/api-reference) exposes only `GET /api/v2/webhooks`. Neither has a create/update/delete endpoint for webhook destinations, even though `POST /api/v2/alerts` exists for alerts themselves. A webhook destination must be created manually in the HyperDX UI (Team Settings → Webhooks) before any alert can be created via `clickstack_save_alert` or the REST API, since `channel.webhookId` is required. Skills should detect an empty `clickstack_get_webhook` result and prompt the user to create one in the UI rather than failing silently. Worth filing as a gap against https://github.com/hyperdxio/hyperdx.
+
+---
+
+## Phase J — General logging and security capabilities (demo-driven, not demo-specific)
+
+**Problem:** the skills ingest and chart single log sources. They can't yet:
+- generate realistic multi-source data with planted incidents;
+- ingest traces or pivot from a log or slow request to its trace;
+- hunt one indicator across sources or run detection rules;
+- show cost and cardinality at scale.
+
+A security + observability demo needs all four; its first consumer is a 60-min technical demo.
+**Everything is built as reusable capability. `demo_rippling/` holds only a scenario config, a
+runbook and prompts.**
+
+**Decisions (2026-12-15):**
+- **JSON sources:** one table per source (json-generic gets a table-name parameter).
+- **Detections:** one SQL per rule → refreshable MV → `logs.detections`; the HyperDX alert
+  fires on new rows.
+- **Traces:** go to `logs.otel_traces` via the otelcol gateway pattern.
+- **Scope trimmed.**
+  - Security: **1 attack story, 2 detections**.
+  - Observability: service overview + slowest requests → trace + agentic 5xx debugging.
+  - Scale/cost/cardinality on a **~1B-row** server-side dataset.
+- **Built but not demoed:** the access-vs-baseline rule + I7 anomaly-alert variant, and
+  the I9 Entity Investigator app. They're reusable capability, kept out of the 60-min script.
+- **Backlog:** I5 (version docs).
+- **Folded:** I8 (pattern discovery) folds into the agentic task; I10 applies only to new
+  alerts (inline).
+
+### J.1 Table list
+
+| Table | Holds | Produced by | Notes |
+|---|---|---|---|
+| `logs.nginx_access` | HTTP edge/access logs | nginx skill (existing) | Edge traffic uses `ServiceName='edge'` |
+| `logs.app_logs` | API-gateway + async-job-worker NDJSON | json-generic, `table=app_logs` | `ServiceName` splits api vs worker; `trace_id`/`span_id` → `TraceId`/`SpanId` |
+| `logs.auth_events` | SSO / IdP auth NDJSON | json-generic, `table=auth_events` | Login success/failure, src IP, user, tenant |
+| `logs.otel_traces` | OTel spans | new traces path (otelcol gateway) | Standard ClickStack `otel_traces` schema |
+| `logs.ioc_index` | Entity → source → hour (count, first/last seen) | MVs from each log table | IOC hunts over long ranges read the index, not raw logs |
+| `logs.detections` | Detection hits | security skill (refreshable MVs) | Carries §2 core columns, so it's a searchable log source |
+| `logs.sensitive_endpoints` | Endpoint pattern → category (pii, bank, export) | security skill (seed rows, user-editable) | Drives the baseline rule and the export rule's action patterns |
+| `logs.app_logs_scale` | ~1B rows with `app_logs` shape and distributions | server-side `INSERT … SELECT FROM numbers()` | Scale/cost/cardinality evidence only; dropped after use |
+
+`logs.syslog` is unchanged and deliberately has no `TraceId`/`SpanId`: syslog never carries
+trace context. JSON tables keep the §12 policy (`JSON(max_dynamic_paths=128)`); the wizard also
+proposes type hints for detected ID fields (`request_id`, `tenant_id`, `user_id`, `client_ip`).
+
+### J.2 Generator event model (`tools/loggen/`)
+
+**Config (YAML):** `seed`, `end` (default now), `duration` (default 24h), base rate, diurnal
+curve, `tenants` (fictional), users per tenant (roles, home IPs), endpoint catalog (method, path
+template, latency profile), job types, scenario list. Output is deterministic for a given seed
+and window.
+
+**Entities:** tenant → user → session → request (`request_id`, `trace_id`, root `span_id`) →
+optional job (`job_id`, same `trace_id`).
+
+**Streams:**
+
+| Stream | Per event | Format → table |
+|---|---|---|
+| edge | Every API request + static/bot noise | nginx combined → `nginx_access` |
+| auth | Daily logins per user (mostly success, occasional failure) | NDJSON → `auth_events` |
+| api | request_id, trace_id, span_id, tenant_id, user_id, endpoint, status, duration_ms | NDJSON → `app_logs` |
+| jobs | job_id, job_type, queue, trace_id, state, wait_ms, run_ms | NDJSON → `app_logs` |
+| traces | Sampled requests (all slow and error requests are kept): api root → db child → enqueue → worker | OTLP JSON → `otel_traces` |
+
+**Scenarios (start offset relative to `end`):**
+- `deploy_spike`: one service's 5xx rate goes to N% on some endpoints for M minutes after a
+  version bump.
+- `slow_endpoint`: p95/p99 elevated on one endpoint (a slow DB child span) for a set duration.
+- `account_takeover_exfil`, the one attack story, in order:
+  1. A credential-stuffing burst from one attacker IP (many usernames, ~all failures, edge 401s).
+  2. One success for an admin at one tenant, from that IP (new for the user).
+  3. A pii/bank request burst.
+  4. A bulk `payroll_report_export` job sharing the request's trace_id.
+  **Decoys:** a high-volume crawler (all 200s, no auth) and a corporate NAT (moderate failures,
+  high success ratio).
+
+**Ground truth:** every run writes `ground_truth.json` (attacker IP, compromised user/tenant,
+decoys, phase timestamps, spike/slow windows, expected detections). `verify.py` asserts against
+it, which makes loggen the live-ingest regression harness too.
+
+**Loading:** files are replayed through the skills' own Vector configs, and through otelcol for
+traces.
+
+### J.3 Security (`clickstack-security` skill)
+
+- **`logs.detections`:** `ReplacingMergeTree` keyed by `(rule_id, entity, window_start)`.
+  Columns: the §2 core columns, `rule_id`, `entity_type`, `entity`, `tenant`, `window_start`,
+  `event_count`, `sources`, `evidence` (JSON).
+- **Rule execution:** each rule is `REFRESH EVERY 5 MINUTE APPEND TO logs.detections` over a
+  lookback window.
+- **Alerts:** one inline HyperDX alert per rule on the `detections` source.
+
+| Rule | Logic |
+|---|---|
+| `credential_stuffing` | Per source IP, 10-min window: failed auths ≥ 20 AND distinct usernames ≥ 10 AND fail ratio ≥ 0.9, over `auth_events` + edge 401s on login paths. The distinct-user and fail-ratio terms reject both decoys; the same shape covers SSH brute force. |
+| `sensitive_action_after_new_ip_login` | Successful login from an IP not seen for that user in the prior N days (24h in a demo), followed within 60 min by an export-category action by the same user and tenant. A sequence join across `auth_events` and `app_logs`. Action patterns are a rule parameter. |
+
+| `sensitive_access_anomaly` *(built, not demoed)* | Per (tenant, user): requests to `sensitive_endpoints` categories in the last 15 min ≥ max(3 × the user's p99 per 15 min over prior history, floor 50); cold-start users fall back to the tenant/role baseline. No-SQL variant: a HyperDX anomaly alert (I7) on the same metric. |
+
+A plain MV only sees the inserted block, so windowed and sequence rules need refreshable MVs.
+
+**IOC hunt and timeline:**
+- A per-table entity mapping generates `logs.entity_events`, a UNION ALL view with
+  `(Timestamp, source, ip, user, tenant, request_id, trace_id, Body)`.
+- `ioc_hunt.sql`: `ioc_index` summary (per-source first/last seen and counts, any range), then
+  a raw drill-down.
+- `entity_timeline.sql`: the ordered kill chain for any entity.
+- **Entity Investigator app** *(built, not demoed; folds I9)*: a ClickStack App that wraps
+  hunt → timeline → detections → trace pivot for any entity.
+
+### J.4 Observability
+
+- **Service Overview dashboard** (json-generic template, offered when the wizard detects
+  status/duration/endpoint fields):
+  - req/s, error rate, p50/p95/p99 by endpoint, top tenants;
+  - a **slowest requests** table whose trace_id opens the trace;
+  - job tiles (queue wait p95, failures) when job fields exist.
+- **Error-rate alert:** inline, validated against `deploy_spike`.
+- **Log ↔ trace pivot:** the `app_logs` source's `traceSourceId` = the `otel_traces` source,
+  and the traces source's `logSourceId` = `app_logs`.
+- **Agentic debugging:** "why did 5xx spike?" answered cold via the MCPs (pattern discovery,
+  deltas, trace drill-down), checked against ground truth.
+
+### J.5 Scale, cost and cardinality
+
+- **`logs.app_logs_scale`:** ~1B rows generated server-side with `app_logs` shape and
+  realistic distributions (Zipfian tenants/endpoints, unique request_id/trace_id per row,
+  ~1M users).
+- **Compression:** per-table compressed vs uncompressed bytes, ratio, bytes/row, and per-column
+  ratios for the high-cardinality ID columns, from `system.parts` / `system.columns`.
+- **Cardinality queries,** timed: `uniqExact` over request_id/user_id/tenant_id, p95 by
+  tenant × endpoint, top-N users over 24h, and a point lookup by request_id. Shows that
+  high-cardinality fields cost nothing extra to keep or query; contrast with per-facet indexing
+  pricing.
+- **Scale note:** extrapolates a stated uncompressed daily volume (e.g. 200 TB/day) to on-disk
+  size at 30/90/365-day retention, and states that synthetic data compresses differently from
+  real data.
+- The scale table is dropped after the demo.
+
+### J.6 Demo consumer (`demo_rippling/`)
+
+Only: `scenario.yaml` (fictional tenants and people), `DEMO_RUNBOOK.md` (technical 60-min
+script, pre-demo steps, exact agentic prompts, fallbacks) and `prompts.md`. No code.
+
+### J.7 Out of scope
+
+- Metrics migration.
+- RunReveal integration (the runbook leaves a slot).
+- A second attack story.
+- A syslog stream in the generator (the SSH skill covers it).
+- Byte-level parity with real Datadog/Cloudflare/Okta formats.
+- auditd (G1).
