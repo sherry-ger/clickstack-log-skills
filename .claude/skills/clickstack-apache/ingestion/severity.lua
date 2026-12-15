@@ -1,19 +1,58 @@
 -- =============================================================================
 -- severity.lua — Fluent Bit Lua filter for Apache access log enrichment
 -- =============================================================================
--- Live-validated with fluent-bit.conf on Fluent Bit 5.2.1 (2026-12-14, I4b).
+-- Moves the parsed fields into LogAttributes under OTel semantic-convention
+-- keys, derives SeverityText/SeverityNumber from the HTTP status code, and sets
+-- ServiceName. The typed columns (status, request_uri, remote_addr, ...) are
+-- MATERIALIZED from these keys in schema/custom_table.sql, which lists the key
+-- set every agent must emit. Never send the typed columns themselves.
 --
--- Derives SeverityText/SeverityNumber from HTTP status code and sets
--- ServiceName and schema defaults not present in the combined log format.
--- Identical structure to clickstack-nginx's severity.lua, minus
--- upstream_response_time (not an Apache concept) and using request_time_us
--- (microseconds, populated only if %D is in your LogFormat) instead of
--- request_time (seconds).
+-- Same as clickstack-nginx's severity.lua (same parser field names), with
+-- APACHE_* env vars and an optional %D latency capture.
+--
+-- Called by fluent-bit.conf FILTER lua section after the parser filter runs.
+-- At that point the record contains all parsed fields plus Body (preserved
+-- by the modify filter before parsing).
 -- =============================================================================
 
+-- "-" is Apache's placeholder for an absent value; same rule in every agent.
+local function dash_empty(v)
+    if v == nil or v == "-" then return "" end
+    return v
+end
+
 function enrich(tag, timestamp, record)
-    -- Derive severity from HTTP status code (see common/COMMON.md §4).
     local status = tonumber(record["status"]) or 0
+    local bytes  = record["body_bytes_sent"]
+    if bytes == nil or bytes == "-" then bytes = "0" end   -- "-" = zero-byte response
+
+    -- LogAttributes is Map(String, String): every value is a string.
+    record["LogAttributes"] = {
+        ["client.address"]              = dash_empty(record["remote_addr"]),
+        ["user.name"]                   = dash_empty(record["remote_user"]),
+        ["http.request.method"]         = record["request_method"] or "",
+        ["url.path"]                    = record["request_uri"] or "",
+        ["http.version"]                = record["http_version"] or "",
+        ["http.response.status_code"]   = string.format("%d", status),
+        ["http.response.body.size"]     = tostring(bytes),
+        ["http.request.header.referer"] = dash_empty(record["http_referer"]),
+        ["user_agent.original"]         = record["http_user_agent"] or "",
+        ["server.address"]              = os.getenv("APACHE_SERVICE_HOST") or "",
+    }
+    -- Latency: only if your LogFormat ends in %D (microseconds) and parsers.conf
+    -- captures it as request_time_us. Emitted in SECONDS (semconv unit).
+    if record["request_time_us"] ~= nil then
+        record["LogAttributes"]["http.server.request.duration"] =
+            string.format("%.6f", (tonumber(record["request_time_us"]) or 0) / 1000000)
+        record["request_time_us"] = nil
+    end
+    for _, k in ipairs({"remote_addr", "remote_user", "request_method", "request_uri",
+                        "http_version", "status", "body_bytes_sent", "http_referer",
+                        "http_user_agent"}) do
+        record[k] = nil
+    end
+
+    -- Aligns with OTel severity numbers (see common/COMMON.md §4).
     if status >= 500 then
         record["SeverityText"]   = "ERROR"
         record["SeverityNumber"] = 17
@@ -28,32 +67,10 @@ function enrich(tag, timestamp, record)
     -- Service identity shown in HyperDX service grouping.
     record["ServiceName"] = os.getenv("APACHE_SERVICE_NAME") or "apache"
 
-    -- request_time_us: only present if your Apache LogFormat includes %D.
-    -- Default combined format does not — defaults to 0. If you added %D and
-    -- it's captured as a field named request_time_us by your parser:
-    --   record["request_time_us"] = tonumber(record["request_time_us"]) or 0
-    record["request_time_us"] = 0
-    record["http_host"]       = os.getenv("APACHE_SERVICE_HOST") or ""
-
-    -- OTel trace context defaults.
+    -- OTel trace context defaults — populate if Apache emits trace IDs.
     record["TraceId"]    = ""
     record["SpanId"]     = ""
     record["TraceFlags"] = 0
-
-    -- body_bytes_sent: parser Types handles integer casting; guard for "-" (zero-byte responses).
-    if record["body_bytes_sent"] == nil or record["body_bytes_sent"] == "-" then
-        record["body_bytes_sent"] = 0
-    end
-
-    -- remote_user: replace "-" (unauthenticated) with empty string.
-    if record["remote_user"] == "-" then
-        record["remote_user"] = ""
-    end
-
-    -- http_referer: replace "-" with empty string.
-    if record["http_referer"] == "-" then
-        record["http_referer"] = ""
-    end
 
     -- Return code 1 = record modified, keep timestamp, use updated record.
     return 1, timestamp, record

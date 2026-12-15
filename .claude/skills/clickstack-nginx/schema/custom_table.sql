@@ -13,6 +13,14 @@
 -- are MATERIALIZED from those keys, so agents never send them (ClickHouse ignores
 -- them if they do, and computes them on insert).
 --
+-- IP hunting (RunReveal's design): no projection, and no index on client_ip. The
+-- remote_addr bloom filter below only serves exact-IP Lucene searches in HyperDX. A
+-- bloom filter can't serve CIDR ranges, and a projection disables distributed index
+-- analysis and bypasses the table's skip indexes. Instead, step 1 queries the
+-- <table>_ip_hourly rollup (rollup_mvs.sql), which is sorted by client_ip, so equality
+-- and CIDR are a key-range read. Step 2 reads this table only for the hours step 1
+-- returned. See README "IP hunting".
+--
 -- Why typed columns at all: HyperDX filters on LogAttributes['k'] compare strings
 -- (`>= '500'`), which breaks numeric ranges, and every map read decompresses the
 -- whole map. A typed column is a real column: numeric filters, cheap reads, and
@@ -41,6 +49,12 @@
 
 ALTER TABLE logs.nginx_access
     ADD COLUMN IF NOT EXISTS remote_addr            String                 MATERIALIZED LogAttributes['client.address']                                                CODEC(ZSTD(3)),
+    -- client_ip: the same address as an IP type, for CIDR hunting and IP rollups.
+    -- IPv6 holds both families (IPv4 is stored as ::ffff:a.b.c.d). toIPv6OrDefault
+    -- turns an empty or garbage value into :: instead of failing the query, which
+    -- isIPAddressInRange(remote_addr, ...) on the String column does. Never put an
+    -- ngrambf/tokenbf/text index on it: on 26.8 those silently drop IPv6 matches.
+    ADD COLUMN IF NOT EXISTS client_ip IPv6 MATERIALIZED toIPv6OrDefault(LogAttributes['client.address']) CODEC(ZSTD(3)),
     ADD COLUMN IF NOT EXISTS remote_user            LowCardinality(String) MATERIALIZED LogAttributes['user.name']                                                     CODEC(ZSTD(3)),
     ADD COLUMN IF NOT EXISTS request_method         LowCardinality(String) MATERIALIZED LogAttributes['http.request.method']                                           CODEC(ZSTD(3)),
     ADD COLUMN IF NOT EXISTS request_uri            String                 MATERIALIZED LogAttributes['url.path']                                                      CODEC(ZSTD(3)),

@@ -2,7 +2,7 @@
 -- rollup_mvs.sql — Materialized views for logs.apache_access
 -- =============================================================================
 -- Run AFTER custom_table.sql (logs.apache_access must exist first).
--- Creates 6 MVs: 2 metadata rollups (HyperDX autocomplete) + 4 analytical.
+-- Creates 7 MVs: 2 metadata rollups (HyperDX autocomplete) + 4 analytical + 1 IP hunting rollup.
 -- Structurally identical to clickstack-nginx/schema/rollup_mvs.sql — same
 -- pattern, apache_access as the source table.
 --
@@ -236,6 +236,47 @@ GROUP BY Timestamp, request_uri, request_method;
 
 
 -- =============================================================================
+-- IP hunting rollup: apache_access_ip_hourly (RunReveal's design)
+-- One row per (client_ip, hour, ServiceName). Sorted by client_ip, so "every hour
+-- this IP / CIDR was seen" is a primary-key range read, not a scan of the log table:
+--   WITH IPv4CIDRToRange(toIPv4('203.0.113.0'), 24) AS r
+--   SELECT Timestamp, sum(count) FROM logs.apache_access_ip_hourly
+--   WHERE client_ip BETWEEN toIPv6(r.1) AND toIPv6(r.2) GROUP BY Timestamp ORDER BY Timestamp;
+-- Then read the raw rows for only those hours (see README "IP hunting").
+-- Keeps 90 days, longer than the 30-day log TTL, so the "when was it seen" answer
+-- outlives the raw rows. Change the TTL to your hunting window.
+-- Follows the MV registration convention (Timestamp bucket, count as
+-- SimpleAggregateFunction(sum, UInt64), AggregatingMergeTree). Rows with no
+-- parseable IP (client_ip = ::) are skipped.
+-- =============================================================================
+
+CREATE TABLE IF NOT EXISTS logs.apache_access_ip_hourly
+(
+    client_ip    IPv6,
+    Timestamp    DateTime,
+    ServiceName  LowCardinality(String),
+    count        SimpleAggregateFunction(sum, UInt64)
+)
+ENGINE = AggregatingMergeTree
+PARTITION BY toYYYYMM(Timestamp)
+ORDER BY (client_ip, Timestamp, ServiceName)
+TTL Timestamp + INTERVAL 90 DAY
+SETTINGS ttl_only_drop_parts = 1;
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS logs.apache_access_ip_hourly_mv
+TO logs.apache_access_ip_hourly
+AS
+SELECT
+    client_ip,
+    toStartOfHour(Timestamp) AS Timestamp,
+    ServiceName,
+    count()                  AS count
+FROM logs.apache_access
+WHERE client_ip != toIPv6('::')
+GROUP BY client_ip, Timestamp, ServiceName;
+
+
+-- =============================================================================
 -- Verification query — run after applying this file:
 -- =============================================================================
 -- SELECT name, engine
@@ -245,6 +286,8 @@ GROUP BY Timestamp, request_uri, request_method;
 --
 -- Expected rows:
 --   apache_access                  MergeTree
+--   apache_access_ip_hourly         AggregatingMergeTree
+--   apache_access_ip_hourly_mv      Materialized View
 --   apache_access_key_rollup_15m   SummingMergeTree
 --   apache_access_key_rollup_15m_mv Materialized View
 --   apache_access_kv_rollup_15m    SummingMergeTree

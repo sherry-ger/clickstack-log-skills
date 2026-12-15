@@ -40,8 +40,8 @@ one table (`spec.md` §2).
 
 | Resource | Detail |
 |----------|--------|
-| **ClickHouse table** | `logs.nginx_access` — canonical ClickStack `otel_logs` schema + 15 typed MATERIALIZED columns |
-| **6 Materialized views** | 2 metadata rollups (HyperDX field discovery) + 4 analytical rollups |
+| **ClickHouse table** | `logs.nginx_access` — canonical ClickStack `otel_logs` schema + 16 typed MATERIALIZED columns |
+| **7 Materialized views** | 2 metadata rollups (HyperDX field discovery) + 4 analytical rollups + IP-hunting rollup |
 | **Ingestion configs** | Vector (recommended), OTel Collector, Fluent Bit, Fluentd |
 | **Dead letter** | local file per agent (unparseable lines never reach ClickHouse) |
 | **Data source** | `nginx_access`, registered via `clickstack_save_source` (Search works) |
@@ -76,6 +76,7 @@ Built in three steps:
 | `LogAttributes` key | Column | Type |
 |---|---|---|
 | `client.address` | `remote_addr` | `String` |
+| `client.address` (same key) | `client_ip` | `IPv6` — CIDR hunting, see "IP hunting" |
 | `user.name` | `remote_user` | `LowCardinality(String)` |
 | `http.request.method` | `request_method` | `LowCardinality(String)` |
 | `url.path` (with query) | `request_uri` | `String` |
@@ -110,6 +111,7 @@ set on `status` and `country_code`, minmax on `request_time`.
 | `nginx_errors_per_min` | 5xx/4xx tiles |
 | `nginx_latency_per_min` | P95/P99 latency |
 | `nginx_top_urls_per_hour` | Top URL tiles |
+| `nginx_access_ip_hourly` | IP hunting: hours each IP was seen (90 days) |
 
 ---
 
@@ -175,6 +177,49 @@ fluentd -c .claude/skills/clickstack-nginx/ingestion/fluentd.conf
 ```
 
 Use it only where Fluentd already runs. It needs `fluent-plugin-record-modifier`.
+
+---
+
+## IP hunting (single IP or CIDR)
+
+This is RunReveal's design. `nginx_access` has no projection and no index on `client_ip`. A bloom
+filter can't serve CIDR ranges, and a projection disables distributed index analysis and
+bypasses the table's skip indexes. Instead:
+
+- `client_ip IPv6` (MATERIALIZED from `client.address`) holds IPv4 and IPv6. A bad value becomes
+  `::` instead of failing the query. `isIPAddressInRange(remote_addr, …)` on the String column
+  **throws** on an empty value.
+- `nginx_access_ip_hourly` (rollup MV): one row per IP, hour and service, sorted by `client_ip`, kept
+  90 days, longer than the raw logs.
+
+```sql
+-- Step 1: when was this range seen? (a key-range read on the rollup)
+WITH IPv4CIDRToRange(toIPv4('203.0.113.0'), 24) AS r
+SELECT Timestamp AS hour, sum(count) AS hits
+FROM logs.nginx_access_ip_hourly
+WHERE client_ip BETWEEN toIPv6(r.1) AND toIPv6(r.2)
+GROUP BY hour ORDER BY hour;
+
+-- Step 2: raw rows, only in those hours (idx_timestamp prunes to them)
+WITH IPv4CIDRToRange(toIPv4('203.0.113.0'), 24) AS r
+SELECT Timestamp, remote_addr, request_method, request_uri, status, Body
+FROM logs.nginx_access
+WHERE toStartOfHour(Timestamp) IN (
+        SELECT Timestamp FROM logs.nginx_access_ip_hourly
+        WHERE client_ip BETWEEN toIPv6(r.1) AND toIPv6(r.2))
+  AND client_ip BETWEEN toIPv6(r.1) AND toIPv6(r.2)
+ORDER BY Timestamp DESC LIMIT 1000;
+```
+
+- Single IP: `client_ip = toIPv6('203.0.113.7')`. IPv6 CIDR:
+  `client_ip BETWEEN (IPv6CIDRToRange(toIPv6('2001:db8::'), 32)).1 AND (…).2`.
+- **Gotcha:** `isIPAddressInRange(toString(client_ip), '10.0.0.0/8')` returns 0 for IPv4,
+  because the stored form is `::ffff:10.x.x.x`. Use the range form above.
+- HyperDX Lucene `remote_addr:"203.0.113.7"` still works for exact IPs (bloom filter on
+  `remote_addr`). For CIDR in HyperDX, switch the filter to SQL and use `client_ip BETWEEN …`.
+- `idx_timestamp` (minmax on `Timestamp`, in the base schema) makes raw `Timestamp` filters prune.
+  On 26.8 the `toStartOfFiveMinutes(Timestamp)` sort key alone doesn't: measured 2442/2442 →
+  4/2442 granules for a 1-hour window.
 
 ---
 
@@ -250,7 +295,7 @@ SELECT count(), max(Timestamp), countIf(status = 0) AS unparsed_status
 FROM logs.nginx_access;                 -- unparsed_status must be 0
 
 SELECT name, engine FROM system.tables
-WHERE database = 'logs' AND name LIKE 'nginx_%';   -- 13 rows
+WHERE database = 'logs' AND name LIKE 'nginx_%';   -- 15 rows
 ```
 
 `test/validate.sql` has one query per dashboard tile.

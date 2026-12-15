@@ -111,7 +111,7 @@ FROM system.tables
 WHERE database = 'logs' AND name LIKE 'nginx_%'
 ORDER BY name;
 ```
-Expected: 13 rows (`nginx_access` + 6 MVs + 6 target tables — see the rollup_mvs.sql footer).
+Expected: 15 rows (`nginx_access` + 7 MVs + 7 target tables — see the rollup_mvs.sql footer).
 
 Never insert into the MATERIALIZED columns. ClickHouse rejects that in an explicit column
 list; with `input_format_skip_unknown_fields=1` (what every agent here uses) it ignores the
@@ -323,7 +323,7 @@ Tell the user:
 |------|---------|
 | `common/schema/otel_logs_base.sql` | Canonical ClickStack `otel_logs` DDL (`__TABLE__` → `nginx_access`) |
 | `schema/custom_table.sql` | Typed MATERIALIZED columns + indexes; documents the `LogAttributes` keys |
-| `schema/rollup_mvs.sql` | 6 MVs: 2 metadata (kv/key rollup) + 4 analytical |
+| `schema/rollup_mvs.sql` | 7 MVs: 2 metadata (kv/key rollup) + 4 analytical + `_ip_hourly` (IP hunting) |
 | `ingestion/vector.yaml` | Vector pipeline (recommended) |
 | `ingestion/otel-gateway.yaml` | OTel Collector → `clickhouse` exporter |
 | `ingestion/fluent-bit.conf` | Fluent Bit pipeline |

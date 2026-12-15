@@ -1,128 +1,91 @@
 -- =============================================================================
--- custom_table.sql — logs.apache_access (Path B: direct-to-ClickHouse)
--- =============================================================================
--- Creates the primary Apache HTTP Server access log table for ClickStack.
--- Ported from the clickstack-nginx pattern (see clickstack-nginx/schema/custom_table.sql).
--- Path B: Vector / Fluent Bit / Fluentd write directly to this table.
+-- custom_table.sql: logs.apache_access on the canonical ClickStack otel_logs schema
 --
--- Reference note: the Grafana dashboard the user sourced (20465_rev1.json,
--- "Apache HTTP server") is a mod_status/apache_exporter Prometheus dashboard —
--- it measures live process state (apache_workers, apache_scoreboard,
--- apache_cpuload, apache_up), not access-log fields. None of those panels can
--- be derived from log lines. This schema instead follows the access-log
--- pattern established for nginx; only the "Load" (requests/sec, bytes sent)
--- and "Response time" concepts from that dashboard translate here, and only
--- if request_time_us is populated (see below). Flag this gap in the dashboard
--- design review — a full port of that Grafana dashboard is not possible from
--- access logs alone.
+-- Run in this order:
+--   1. common/schema/otel_logs_base.sql with __TABLE__ -> apache_access
+--   2. this file (typed hot-field columns + indexes)
+--   3. schema/rollup_mvs.sql
 --
--- Default Apache "combined" LogFormat has NO request-time field (unlike
--- nginx's $request_time, which is in nginx's default combined format).
--- To get latency, add %D (microseconds) to the Apache LogFormat directive:
+-- One table for every agent: Vector, Fluent Bit and Fluentd all write
+-- logs.apache_access. Every parsed field lives in LogAttributes under an OTel
+-- semantic-convention key. The columns below are MATERIALIZED from those keys,
+-- so agents never send them: ClickHouse ignores the value if an agent does, and
+-- computes the column on insert. Same model as clickstack-nginx.
+--
+-- IP hunting (RunReveal's design): no projection, and no index on client_ip. The
+-- remote_addr bloom filter below only serves exact-IP Lucene searches in HyperDX. A
+-- bloom filter can't serve CIDR ranges, and a projection disables distributed index
+-- analysis and bypasses the table's skip indexes. Instead, step 1 queries the
+-- <table>_ip_hourly rollup (rollup_mvs.sql), which is sorted by client_ip, so equality
+-- and CIDR are a key-range read. Step 2 reads this table only for the hours step 1
+-- returned. See README "IP hunting".
+--
+-- Why typed columns at all: HyperDX filters on LogAttributes['k'] compare strings
+-- (`>= '500'`), which breaks numeric ranges, and every map read decompresses the
+-- whole map. A typed column is a real column, with numeric filters and cheap
+-- reads. The rollup MVs and dashboard SQL use the typed columns directly. Column
+-- names are the ones the dashboard, alerts and MVs already use.
+--
+-- LogAttributes keys (all agents must emit exactly these; values are strings):
+--   client.address                 %h
+--   user.name                      %u ("" when "-")
+--   http.request.method            method from %r
+--   url.path                       path (with query string) from %r
+--   http.version                   protocol from %r, e.g. HTTP/1.1
+--   http.response.status_code      %>s
+--   http.response.body.size        %b ("0" when "-")
+--   http.request.header.referer    %{Referer}i ("" when "-")
+--   user_agent.original            %{User-agent}i
+--   server.address                 APACHE_SERVICE_HOST (optional; or %v with vhost_combined)
+-- Only present if your LogFormat includes it (combined does not):
+--   http.server.request.duration   %D converted to SECONDS (semconv unit); the
+--                                  request_time_us column converts back to µs
+-- Only present if an agent enriches with GeoIP:
+--   geo.country.iso_code, geo.country.name, geo.locality.name,
+--   geo.location.lat, geo.location.lon
+--
+-- Latency: add %D (microseconds) to the Apache LogFormat:
 --   LogFormat "%h %l %u %t \"%r\" %>s %b \"%{Referer}i\" \"%{User-agent}i\" %D" combined_timing
--- request_time_us defaults to 0 when %D is not configured (matches the
--- P95 Latency null/0 caveat already documented for nginx).
+-- Virtual host: use vhost_combined (%v prefix) and emit it as server.address.
 --
--- Default Apache combined format also has no vhost field. To populate
--- http_host, use the "vhost_combined" LogFormat (prepends %v):
---   LogFormat "%v %h %l %u %t \"%r\" %>s %b \"%{Referer}i\" \"%{User-agent}i\"" vhost_combined
---
--- TraceId/SpanId/TraceFlags included (empty defaults) for optional trace
--- correlation, matching the nginx table — no cost when unused.
---
--- To change retention: modify the INTERVAL value in the TTL line. Default: 30 days.
+-- Access logs only: mod_status/apache_exporter metrics (workers, scoreboard,
+-- CPU load) cannot be derived from log lines.
 -- =============================================================================
 
-CREATE DATABASE IF NOT EXISTS logs;
+ALTER TABLE logs.apache_access
+    ADD COLUMN IF NOT EXISTS remote_addr     String                 MATERIALIZED LogAttributes['client.address']                                                          CODEC(ZSTD(3)),
+    -- client_ip: the same address as an IP type, for CIDR hunting and IP rollups.
+    -- IPv6 holds both families (IPv4 is stored as ::ffff:a.b.c.d). toIPv6OrDefault
+    -- turns an empty or garbage value into :: instead of failing the query, which
+    -- isIPAddressInRange(remote_addr, ...) on the String column does. Never put an
+    -- ngrambf/tokenbf/text index on it: on 26.8 those silently drop IPv6 matches.
+    ADD COLUMN IF NOT EXISTS client_ip IPv6 MATERIALIZED toIPv6OrDefault(LogAttributes['client.address']) CODEC(ZSTD(3)),
+    ADD COLUMN IF NOT EXISTS remote_user     LowCardinality(String) MATERIALIZED LogAttributes['user.name']                                                               CODEC(ZSTD(3)),
+    ADD COLUMN IF NOT EXISTS request_method  LowCardinality(String) MATERIALIZED LogAttributes['http.request.method']                                                     CODEC(ZSTD(3)),
+    ADD COLUMN IF NOT EXISTS request_uri     String                 MATERIALIZED LogAttributes['url.path']                                                                CODEC(ZSTD(3)),
+    ADD COLUMN IF NOT EXISTS http_version    LowCardinality(String) MATERIALIZED LogAttributes['http.version']                                                            CODEC(ZSTD(3)),
+    ADD COLUMN IF NOT EXISTS status          UInt16                 MATERIALIZED toUInt16OrDefault(LogAttributes['http.response.status_code'], toUInt16(0))               CODEC(ZSTD(3)),
+    ADD COLUMN IF NOT EXISTS body_bytes_sent UInt64                 MATERIALIZED toUInt64OrDefault(LogAttributes['http.response.body.size'], toUInt64(0))                 CODEC(ZSTD(3)),
+    ADD COLUMN IF NOT EXISTS http_referer    String                 MATERIALIZED LogAttributes['http.request.header.referer']                                             CODEC(ZSTD(3)),
+    ADD COLUMN IF NOT EXISTS http_user_agent String                 MATERIALIZED LogAttributes['user_agent.original']                                                     CODEC(ZSTD(3)),
+    ADD COLUMN IF NOT EXISTS http_host       LowCardinality(String) MATERIALIZED LogAttributes['server.address']                                                          CODEC(ZSTD(3)),
+    -- Seconds (semconv) -> microseconds, the unit the dashboard/MVs were built on.
+    ADD COLUMN IF NOT EXISTS request_time_us UInt32                 MATERIALIZED toUInt32(round(toFloat64OrZero(LogAttributes['http.server.request.duration']) * 1000000)) CODEC(ZSTD(3)),
+    ADD COLUMN IF NOT EXISTS country_code    LowCardinality(String) MATERIALIZED LogAttributes['geo.country.iso_code']                                                    CODEC(ZSTD(3)),
+    ADD COLUMN IF NOT EXISTS country_name    LowCardinality(String) MATERIALIZED LogAttributes['geo.country.name']                                                        CODEC(ZSTD(3)),
+    ADD COLUMN IF NOT EXISTS city_name       String                 MATERIALIZED LogAttributes['geo.locality.name']                                                       CODEC(ZSTD(3)),
+    ADD COLUMN IF NOT EXISTS latitude        Float32                MATERIALIZED toFloat32OrDefault(LogAttributes['geo.location.lat'], toFloat32(0))                      CODEC(ZSTD(3)),
+    ADD COLUMN IF NOT EXISTS longitude       Float32                MATERIALIZED toFloat32OrDefault(LogAttributes['geo.location.lon'], toFloat32(0))                      CODEC(ZSTD(3));
 
-CREATE TABLE IF NOT EXISTS logs.apache_access
-(
-    -- -------------------------------------------------------------------------
-    -- Core ClickStack columns (aligned with otel_logs schema)
-    -- -------------------------------------------------------------------------
-    Timestamp               DateTime64(9)                   CODEC(Delta(8), ZSTD(1)),
-    TraceId                 String          DEFAULT ''      CODEC(ZSTD(1)),
-    SpanId                  String          DEFAULT ''      CODEC(ZSTD(1)),
-    TraceFlags              UInt8           DEFAULT 0,
-    SeverityText            LowCardinality(String)          CODEC(ZSTD(1)),
-    SeverityNumber          UInt8           DEFAULT 0,
-    ServiceName             LowCardinality(String)          CODEC(ZSTD(1)),
-    Body                    String                          CODEC(ZSTD(1)),
-    LogAttributes           Map(LowCardinality(String), String) CODEC(ZSTD(1)),
-    -- Zero-storage ALIAS for key=value full-text search, matching otel_logs.
-    LogAttributeItems       Array(String) ALIAS arrayMap((arr) -> concat(arr.1, '=', arr.2), LogAttributes::Array(Tuple(String, String))),
+-- Skip indexes on the hot columns (same set the pre-K3 typed table had).
+-- bloom_filter(0.01): explicit 1% false-positive rate; the unstated default has
+-- differed across ClickHouse versions.
+ALTER TABLE logs.apache_access
+    ADD INDEX IF NOT EXISTS idx_request_uri     request_uri     TYPE text(tokenizer = 'splitByNonAlpha'),
+    ADD INDEX IF NOT EXISTS idx_remote_addr     remote_addr     TYPE bloom_filter(0.01) GRANULARITY 1,
+    ADD INDEX IF NOT EXISTS idx_status          status          TYPE set(64) GRANULARITY 1,
+    ADD INDEX IF NOT EXISTS idx_request_time_us request_time_us TYPE minmax GRANULARITY 1,
+    ADD INDEX IF NOT EXISTS idx_country_code    country_code    TYPE set(256) GRANULARITY 1;
 
-    -- -------------------------------------------------------------------------
-    -- Apache access log parsed fields (combined / vhost_combined format)
-    -- -------------------------------------------------------------------------
-    remote_addr             IPv4            DEFAULT 0       CODEC(ZSTD(1)),
-    remote_user             LowCardinality(String) DEFAULT '' CODEC(ZSTD(1)),
-    request_method          LowCardinality(String) DEFAULT '' CODEC(ZSTD(1)),
-    request_uri             String          DEFAULT ''      CODEC(ZSTD(1)),
-    http_version            LowCardinality(String) DEFAULT '' CODEC(ZSTD(1)),
-    status                  UInt16          DEFAULT 0       CODEC(ZSTD(1)),
-    body_bytes_sent         UInt64          DEFAULT 0       CODEC(Delta(8), ZSTD(1)),
-    http_referer            String          DEFAULT ''      CODEC(ZSTD(1)),
-    http_user_agent         String          DEFAULT ''      CODEC(ZSTD(1)),
-    -- request_time_us: microseconds ($D directive). 0 if LogFormat lacks %D.
-    request_time_us         UInt32          DEFAULT 0       CODEC(ZSTD(1)),
-    -- http_host: virtual host ($v directive). '' unless vhost_combined format is used.
-    http_host               LowCardinality(String) DEFAULT '' CODEC(ZSTD(1)),
-
-    -- -------------------------------------------------------------------------
-    -- GeoIP enrichment columns (optional — populated by Vector geoip transform)
-    -- -------------------------------------------------------------------------
-    -- See common/enrichment/geoip.sql for query-time enrichment of historical data.
-    country_code            LowCardinality(String) DEFAULT '' CODEC(ZSTD(1)),
-    country_name            LowCardinality(String) DEFAULT '' CODEC(ZSTD(1)),
-    city_name               String          DEFAULT ''      CODEC(ZSTD(1)),
-    latitude                Float32         DEFAULT 0       CODEC(ZSTD(1)),
-    longitude               Float32         DEFAULT 0       CODEC(ZSTD(1)),
-
-    -- -------------------------------------------------------------------------
-    -- Indexes
-    -- -------------------------------------------------------------------------
-    -- No GRANULARITY on text() indexes: see clickstack-nginx/schema/custom_table.sql
-    -- for the full rationale (confirmed live, 2026-07-09).
-    INDEX idx_lower_body        lower(Body)       TYPE text(tokenizer = 'splitByNonAlpha'),
-    -- Attribute key/value search — matches otel_logs' idx_log_attr_key / idx_log_attr_items.
-    INDEX idx_log_attr_key      mapKeys(LogAttributes) TYPE text(tokenizer = 'array'),
-    INDEX idx_log_attr_items    LogAttributeItems TYPE text(tokenizer = 'array'),
-    -- Trace correlation lookup, matches otel_logs' idx_trace_id (no-op cost when TraceId is empty).
-    INDEX idx_trace_id          TraceId           TYPE text(tokenizer = 'array'),
-    INDEX idx_request_uri       request_uri       TYPE text(tokenizer = 'splitByNonAlpha'),
-    INDEX idx_remote_addr       remote_addr       TYPE bloom_filter(0.01) GRANULARITY 1,
-    -- Bounded set size, not set(0)/unlimited — see clickstack-nginx's file for the rationale.
-    INDEX idx_status            status            TYPE set(64) GRANULARITY 1,
-    INDEX idx_request_time_us   request_time_us   TYPE minmax GRANULARITY 1,
-    INDEX idx_country_code      country_code      TYPE set(256) GRANULARITY 1
-)
-ENGINE = MergeTree
-PARTITION BY toDate(Timestamp)
--- ORDER BY chosen for the most common HyperDX query pattern:
---   time range → service → status code → individual event lookup
---
--- Trailing component correction (2026-07-09): negate(toUnixTimestamp64Nano(Timestamp)),
--- not plain Timestamp — see clickstack-nginx's file for the full rationale.
-ORDER BY (toStartOfFiveMinutes(Timestamp), ServiceName, status, negate(toUnixTimestamp64Nano(Timestamp)))
--- TTL: drop entire partitions after 30 days (ttl_only_drop_parts avoids rewrites).
-TTL toDateTime(Timestamp) + INTERVAL 30 DAY
--- enable_block_number_column/enable_block_offset_column persist _block_number/_block_offset
--- virtual columns across merges — required for HyperDX's stable live-tail cursor. Matches
--- the official otel_logs schema (https://clickhouse.com/docs/use-cases/observability/clickstack/ingesting-data/schemas).
-SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1, enable_block_number_column = 1, enable_block_offset_column = 1;
-
-
--- =============================================================================
--- Sample source format (sample_logs/apache_logs.txt — Common Log Format, combined):
--- 83.149.9.216 - - [17/May/2015:10:05:03 +0000] "GET /path/to/file.png HTTP/1.1"
---   200 203023 "http://referer.example.com/" "Mozilla/5.0 (...) Chrome/32.0.1700.77"
--- No %D (request_time_us) or %v (http_host) present in this sample — both will be 0/''.
--- =============================================================================
-
--- =============================================================================
--- Severity mapping (same as nginx — see common/COMMON.md §4):
---   status >= 500 → SeverityText='ERROR', SeverityNumber=17
---   status >= 400 → SeverityText='WARN',  SeverityNumber=13
---   else          → SeverityText='INFO',  SeverityNumber=9
--- =============================================================================
+-- Severity mapping (same as nginx; see common/COMMON.md §4), applied by the agents:
+--   status >= 500 → ERROR / 17;  status >= 400 → WARN / 13;  else INFO / 9

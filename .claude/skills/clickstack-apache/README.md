@@ -4,10 +4,25 @@ End-to-end Apache HTTP Server access log ingestion for ClickStack Cloud.
 
 Invoke with: `set up apache logs`, `ingest apache access logs`, `apache clickstack`, or any similar phrase.
 
-**Status:** schema + all drafts authored; **nothing has been applied to or tested
-against live ClickHouse Cloud yet** (deliberate — schema/dashboard authoring came
-first, live validation is a separate follow-up). Every file here should be treated
-the way clickstack-nginx's Phase A drafts were: correct in intent, not yet proven.
+Same model as `clickstack-nginx`: one table on ClickStack's canonical `otel_logs` schema.
+Every agent writes the parsed fields into `LogAttributes` under OTel semantic-convention keys,
+and ClickHouse derives typed columns from them.
+
+```
+ apache access.log
+       ├─ Vector ──────┐
+       ├─ Fluent Bit ──┤  same semconv LogAttributes keys (schema/custom_table.sql)
+       └─ Fluentd ─────┘
+                       ▼
+        logs.apache_access (canonical otel_logs + typed MATERIALIZED columns)
+                       │
+                       ├─ MVs → kv/key rollups, requests/errors/latency per min, top URLs
+                       ▼
+       HyperDX source "apache_access" · "Apache Overview" dashboard · 2 alerts
+```
+
+**Status (2026-12-15, K3):** schema applied live and the source updated. The agent configs
+were ported but are **not yet re-validated live**; their pre-port versions passed I4/I4b.
 
 ---
 
@@ -15,9 +30,9 @@ the way clickstack-nginx's Phase A drafts were: correct in intent, not yet prove
 
 | Resource | Detail |
 |----------|--------|
-| **ClickHouse table** | `logs.apache_access` — typed columns for all Apache combined log fields |
-| **6 Materialized views** | 2 metadata rollups (HyperDX autocomplete) + 4 analytical rollups |
-| **Ingestion configs** | Vector (recommended), Fluent Bit, Fluentd, OTel Collector |
+| **ClickHouse table** | `logs.apache_access` — canonical ClickStack `otel_logs` schema + 16 typed MATERIALIZED columns |
+| **7 Materialized views** | 2 metadata rollups (HyperDX autocomplete) + 4 analytical rollups + IP-hunting rollup |
+| **Ingestion configs** | Vector (recommended), Fluent Bit, Fluentd |
 | **Dashboard** | "Apache Overview" — 20 tiles across 5 sections |
 | **Alerts** | Error Rate >5% and P95 Latency >2000ms (5-min windows) |
 
@@ -46,33 +61,37 @@ Apache LogFormat.
 
 ## Schema overview
 
-### `logs.apache_access` (Path B — custom table)
+Built in three steps:
 
-| Column | Type | Notes |
-|--------|------|-------|
-| `Timestamp` | `DateTime64(9)` | Event time from log |
-| `ServiceName` | `LowCardinality(String)` | Set via `APACHE_SERVICE_NAME` env var |
-| `SeverityText` | `LowCardinality(String)` | Derived: 5xx→ERROR, 4xx→WARN, else INFO |
-| `Body` | `String` | Original raw log line — full-text indexed |
-| `remote_addr` | `IPv4` | Client IP |
-| `request_method` | `LowCardinality(String)` | GET, POST, etc. |
-| `request_uri` | `String` | Path + query string |
-| `status` | `UInt16` | HTTP status code |
-| `body_bytes_sent` | `UInt64` | Response size in bytes |
-| `request_time_us` | `UInt32` | Microseconds (0 unless `%D` is in your LogFormat) |
-| `http_host` | `LowCardinality(String)` | Virtual host (empty unless `vhost_combined` format) |
-| `http_user_agent` | `String` | User-Agent header |
-| `http_referer` | `String` | Referer header |
-| `TraceId` / `SpanId` | `String` | OTel trace context (empty if not configured) |
+1. `common/schema/otel_logs_base.sql` (`__TABLE__` → `apache_access`): the ClickStack
+   `otel_logs` schema (core columns, attribute maps, text indexes,
+   `ORDER BY (toStartOfFiveMinutes(Timestamp), ServiceName, Timestamp)`, 30-day TTL).
+2. `schema/custom_table.sql`: the typed columns, MATERIALIZED from `LogAttributes`.
+3. `schema/rollup_mvs.sql`.
 
-Unlike nginx, there is **no `upstream_response_time` column** — that's an
-nginx-specific reverse-proxy concept with no Apache equivalent.
+| `LogAttributes` key | Column | Type |
+|---|---|---|
+| `client.address` (`%h`) | `remote_addr` | `String` |
+| `client.address` (same key) | `client_ip` | `IPv6` — CIDR hunting, see "IP hunting" |
+| `user.name` (`%u`) | `remote_user` | `LowCardinality(String)` |
+| `http.request.method` | `request_method` | `LowCardinality(String)` |
+| `url.path` (with query) | `request_uri` | `String` |
+| `http.version` | `http_version` | `LowCardinality(String)` |
+| `http.response.status_code` (`%>s`) | `status` | `UInt16` |
+| `http.response.body.size` (`%b`) | `body_bytes_sent` | `UInt64` |
+| `http.request.header.referer` | `http_referer` | `String` |
+| `user_agent.original` | `http_user_agent` | `String` |
+| `server.address` (`APACHE_SERVICE_HOST` or `%v`) | `http_host` | `LowCardinality(String)` |
+| `http.server.request.duration` (`%D`, emitted in **seconds**) | `request_time_us` (µs) | `UInt32` |
+| `geo.*` (GeoIP enrichment) | `country_code`, `country_name`, `city_name`, `latitude`, `longitude` | |
 
-**TTL:** 30 days (configurable — see `schema/custom_table.sql`)
-**Indexes:** full-text on `Body`, `LogAttributes` key/value, `TraceId`, text on
-`request_uri`, bloom_filter on `remote_addr`, set on `status`, minmax on `request_time_us`
-— all verified against ClickStack's own `otel_logs` schema from the start (see
-`common/COMMON.md` §3/§5), unlike nginx's schema which needed a live correction.
+Agents emit `%D` in seconds (the semconv unit), and the column converts it back to
+microseconds, the unit the dashboard and MVs use.
+
+Unlike nginx, there is **no `upstream_response_time`** column; it is an nginx reverse-proxy concept.
+
+**Indexes added on top of the base:** text on `request_uri`, bloom_filter on `remote_addr`,
+set on `status` and `country_code`, minmax on `request_time_us`.
 
 ### Materialized views
 
@@ -84,19 +103,19 @@ nginx-specific reverse-proxy concept with no Apache equivalent.
 | `apache_errors_per_min` | AggregatingMergeTree | Error breakdown tiles |
 | `apache_latency_per_min` | AggregatingMergeTree | P95/P99 latency tiles |
 | `apache_top_urls_per_hour` | AggregatingMergeTree | Top URLs tiles |
+| `apache_access_ip_hourly` | AggregatingMergeTree | IP hunting: hours each IP was seen (90 days) |
 
 These follow ClickStack's MV registration convention (`Timestamp`/`count`/
-`<fn>__<column>`, see `common/COMMON.md` §9) from the start — nginx's rollups
-needed a live migration to reach this state; apache's don't.
+`<fn>__<column>`, see `common/COMMON.md` §9).
 
 ---
 
-## Ingestion paths
+## Ingestion
 
-### Path B — Vector (recommended)
+### Vector (recommended)
 
-Reads Apache combined log format directly. Parses with `parse_apache_log`, maps
-all fields to schema columns, derives severity from status code.
+Reads Apache combined log format directly. Parses with `parse_apache_log`, builds
+`LogAttributes`, derives severity from status code.
 
 ```bash
 # Vector >= 0.57 (tested on 0.64.0) does not expand ${VAR} in config files, so
@@ -114,7 +133,7 @@ vector --config .claude/skills/clickstack-apache/ingestion/vector.yaml
 No JSON log format variant is provided — Apache has no built-in JSON-escaping
 `LogFormat` directive the way nginx does.
 
-### Path B — Fluent Bit (K8s DaemonSets)
+### Fluent Bit (K8s DaemonSets)
 
 ```bash
 fluent-bit \
@@ -124,30 +143,60 @@ fluent-bit \
 
 Update the two absolute path placeholders in `fluent-bit.conf` (`Parsers_File` and `script`).
 
-### Path B — Fluentd (legacy environments)
+### Fluentd (legacy environments)
 
 ```bash
 fluentd -c .claude/skills/clickstack-apache/ingestion/fluentd.conf
 ```
 
-### Path A — OTel Collector (shelved)
+### OTel Collector
 
-> **Shelved — not offered by the skill.** Path A sends to ClickStack's shared `otel_logs`
-> table, which this project rejected (`spec.md` §2). The config passes `otelcol-contrib
-> validate` on 0.167.0 but has never sent live data. Kept for reference only.
+There is no apache collector config. Adapt `clickstack-nginx/ingestion/otel-gateway.yaml`
+(same combined regex and key set, `logs_table_name: apache_access`). OTLP into the shared,
+managed `default.otel_logs` table is not offered (`spec.md` §2).
 
-```bash
-export CLICKSTACK_OTLP_ENDPOINT=https://abc123.us-east-1.aws.clickhouse.cloud:4318
-export CLICKHOUSE_USER=clickstack_ingest   # insert-only user from clickstack-setup — never `default`
-export CLICKHOUSE_PASSWORD=<password>
-export APACHE_LOG_PATH=/var/log/apache2/access.log
+---
 
-otelcol-contrib --config .claude/skills/clickstack-apache/ingestion/otel-collector.yaml
+## IP hunting (single IP or CIDR)
+
+This is RunReveal's design. `apache_access` has no projection and no index on `client_ip`. A bloom
+filter can't serve CIDR ranges, and a projection disables distributed index analysis and
+bypasses the table's skip indexes. Instead:
+
+- `client_ip IPv6` (MATERIALIZED from `client.address`) holds IPv4 and IPv6. A bad value becomes
+  `::` instead of failing the query. `isIPAddressInRange(remote_addr, …)` on the String column
+  **throws** on an empty value.
+- `apache_access_ip_hourly` (rollup MV): one row per IP, hour and service, sorted by `client_ip`, kept
+  90 days, longer than the raw logs.
+
+```sql
+-- Step 1: when was this range seen? (a key-range read on the rollup)
+WITH IPv4CIDRToRange(toIPv4('203.0.113.0'), 24) AS r
+SELECT Timestamp AS hour, sum(count) AS hits
+FROM logs.apache_access_ip_hourly
+WHERE client_ip BETWEEN toIPv6(r.1) AND toIPv6(r.2)
+GROUP BY hour ORDER BY hour;
+
+-- Step 2: raw rows, only in those hours (idx_timestamp prunes to them)
+WITH IPv4CIDRToRange(toIPv4('203.0.113.0'), 24) AS r
+SELECT Timestamp, remote_addr, request_method, request_uri, status, Body
+FROM logs.apache_access
+WHERE toStartOfHour(Timestamp) IN (
+        SELECT Timestamp FROM logs.apache_access_ip_hourly
+        WHERE client_ip BETWEEN toIPv6(r.1) AND toIPv6(r.2))
+  AND client_ip BETWEEN toIPv6(r.1) AND toIPv6(r.2)
+ORDER BY Timestamp DESC LIMIT 1000;
 ```
 
-Path A writes to `otel_logs`, not `logs.apache_access`. The materialized columns
-(`schema/otel_materialized_cols.sql`) use the same generic names as clickstack-nginx's
-copy and are safe/idempotent to run alongside it — see `spec.md` §6.
+- Single IP: `client_ip = toIPv6('203.0.113.7')`. IPv6 CIDR:
+  `client_ip BETWEEN (IPv6CIDRToRange(toIPv6('2001:db8::'), 32)).1 AND (…).2`.
+- **Gotcha:** `isIPAddressInRange(toString(client_ip), '10.0.0.0/8')` returns 0 for IPv4,
+  because the stored form is `::ffff:10.x.x.x`. Use the range form above.
+- HyperDX Lucene `remote_addr:"203.0.113.7"` still works for exact IPs (bloom filter on
+  `remote_addr`). For CIDR in HyperDX, switch the filter to SQL and use `client_ip BETWEEN …`.
+- `idx_timestamp` (minmax on `Timestamp`, in the base schema) makes raw `Timestamp` filters prune.
+  On 26.8 the `toStartOfFiveMinutes(Timestamp)` sort key alone doesn't: measured 2442/2442 →
+  4/2442 granules for a 1-hour window.
 
 ---
 
@@ -210,8 +259,9 @@ without an implicit column set"; fix it by re-saving with `Body` set.
 
 ## Manual execution (no MCPs)
 
-1. **Schema:** run `schema/custom_table.sql` then `schema/rollup_mvs.sql` in the
-   ClickHouse Cloud SQL editor.
+1. **Schema:** in the ClickHouse Cloud SQL editor and in this order, run
+   `common/schema/otel_logs_base.sql` (`__TABLE__` → `apache_access`), then
+   `schema/custom_table.sql`, then `schema/rollup_mvs.sql`.
 2. **Dashboard:** create "Apache Overview" in HyperDX UI using `mcp/dashboard.json`
    as a reference (replace `<connectionId>` placeholders first).
 3. **Alerts:** create alerts in HyperDX UI using `mcp/alerts.json` as reference.
@@ -224,11 +274,11 @@ without an implicit column set"; fix it by re-saving with `Body` set.
 After ingestion starts:
 
 ```sql
--- Confirm rows are arriving
-SELECT count(), max(Timestamp) FROM logs.apache_access;
+-- Confirm rows are arriving and parsed (unparsed_status must be 0)
+SELECT count(), max(Timestamp), countIf(status = 0) AS unparsed_status FROM logs.apache_access;
 
--- Confirm MVs are populated
-SELECT name, count() AS rows FROM system.tables
+-- Confirm the 15 objects exist
+SELECT name, engine FROM system.tables
 WHERE database = 'logs' AND name LIKE 'apache_%';
 ```
 
@@ -244,12 +294,14 @@ WHERE lower(Body) LIKE '%api/v1%';
 
 ## Extending this skill
 
-- **Add GeoIP enrichment:** port the commented `geoip_enrich`/`geoip_flatten`
-  block from `clickstack-nginx/ingestion/vector.yaml`; tile #19 (Top Countries)
-  will then return data.
-- **Enable latency tiles:** add `%D` to your Apache `LogFormat` directive,
-  uncomment the `request_time_us` line in `vector.yaml`. Tile #4 and alert #2 activate.
-- **Enable http_host:** switch to `vhost_combined` LogFormat (`%v` prefix) and
-  parse the extra field, or set a static `APACHE_SERVICE_HOST` value.
+- **Add GeoIP enrichment:** copy the commented `enrichment_tables` + `geoip_enrich`
+  block from `clickstack-nginx/ingestion/vector.yaml` (writes the `geo.*` keys);
+  tile #19 (Top Countries) will then return data.
+- **Enable latency tiles:** add `%D` to your Apache `LogFormat` directive and
+  uncomment the `http.server.request.duration` lines in the agent. Tile #4 and alert #2 activate.
+- **Enable http_host:** switch to `vhost_combined` LogFormat (`%v` prefix) and emit it
+  as `server.address`, or set a static `APACHE_SERVICE_HOST` value.
+- **A new field:** emit it under a semconv key in every agent. If you filter or aggregate
+  on it, add a MATERIALIZED column in `custom_table.sql`.
 - **Multiple apache instances:** set different `APACHE_SERVICE_NAME` values per
   instance. Filter by `ServiceName` in HyperDX to see per-instance breakdowns.

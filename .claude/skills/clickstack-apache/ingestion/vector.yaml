@@ -1,10 +1,9 @@
 # =============================================================================
 # vector.yaml — Apache access log ingestion for ClickStack (Path B)
 # =============================================================================
-# LIVE-VALIDATED on Vector 0.64.0 (2026-12-14, prompt_plan.md I4): ran as clickstack_ingest,
-# test/sample_access.log (2xx/3xx lines) landed fully parsed in logs.apache_access
-# and the rollups, and a malformed line went to the dead-letter file. The other
-# configs in this directory (fluent-bit, fluentd) are not yet live-validated.
+# NOT YET RE-VALIDATED after the K3 port to the canonical schema (LogAttributes
+# semconv keys, 2026-12-15). The previous typed-column version was live-validated
+# 2026-12-14 (I4/I4b). The nginx port of the same pattern passed a 4-agent parity test.
 #
 # Install Vector:
 #   curl --proto '=https' --tlsv1.2 -sSf https://sh.vector.dev | bash
@@ -33,14 +32,14 @@
 # Optional environment variables (read at runtime by VRL get_env_var(), so the
 # value is data, never spliced into config or VRL source):
 #   APACHE_SERVICE_NAME  default: apache  (ServiceName column in HyperDX)
-#   APACHE_SERVICE_HOST  default: ""      (http_host when using default combined
-#                        format, which has no vhost field — see custom_table.sql)
+#   APACHE_SERVICE_HOST  default: ""      (LogAttributes server.address → http_host;
+#                        combined format has no vhost field — see custom_table.sql)
 #
 # Log format handled: Apache "combined" (default)
 #   %h %l %u %t "%r" %>s %b "%{Referer}i" "%{User-agent}i"
 #
 # For latency, add %D (microseconds) to your Apache LogFormat directive and
-# uncomment the request_time_us line in the transform below — see
+# uncomment the http.server.request.duration lines in the transform below — see
 # schema/custom_table.sql header for the exact LogFormat string.
 #
 # Apache has no standard JSON access log format (unlike nginx's escape=json
@@ -100,67 +99,64 @@ transforms:
       }
       . |= parsed
 
-      # 3. Map VRL field names → schema column names.
-      #    parse_apache_log("combined") returns: host, identity, user, method,
-      #    path, protocol, status (int), size (int or "-"), referrer, agent, timestamp.
-      #    "identity" (the RFC 1413 ident field, %l) is almost always "-" in
-      #    practice and has no dedicated schema column — dropped, same as nginx.
-      .remote_addr      = del(.host)          # dotted-decimal string; ClickHouse coerces to IPv4
-      .remote_user      = string(del(.user)) ?? ""
-      .request_method   = string(del(.method)) ?? ""
-      .request_uri      = string(del(.path)) ?? ""
-      .http_version     = string(del(.protocol)) ?? ""
-      .body_bytes_sent  = int(del(.size)) ?? 0     # "-" for empty responses -> 0
-      .http_referer     = string(del(.referrer)) ?? ""
-      if .http_referer == "-" { .http_referer = "" }   # "-" = no referer; same as Fluent Bit/Fluentd
-      .http_user_agent  = string(del(.agent)) ?? ""
-      .Timestamp        = del(.timestamp)     # Vector timestamp type; serialized as ISO 8601
+      # 3. parse_apache_log("combined") returns: host, identity, user, method,
+      #    path, protocol, status (int), size (int; absent when "-"), referrer,
+      #    agent, timestamp. "identity" (RFC 1413 ident, %l) is almost always "-"
+      #    and is dropped, same as nginx.
+      status = int(del(.status)) ?? 0
+      user = string(del(.user)) ?? ""
+      if user == "-" { user = "" }
+      referer = string(del(.referrer)) ?? ""
+      if referer == "-" { referer = "" }     # "-" = no referer; same rule in every agent
       del(.identity)
 
-      # 4. request_time_us: microseconds, only present if your Apache LogFormat
-      #    includes %D. Default combined format does not — defaults to 0.
-      #    If you added %D, uncomment (it will appear as a trailing field your
-      #    LogFormat defines — adjust the parse step or add a regex_parser for it):
-      #      .request_time_us = to_int(.request_time_us) ?? 0
-      .request_time_us = 0
+      # 4. Every parsed field goes into LogAttributes under its OTel semantic-convention
+      #    key. The typed columns (status, request_uri, remote_addr, ...) are
+      #    MATERIALIZED from these keys in schema/custom_table.sql, which also lists
+      #    the key set every agent must emit. Values are strings. Never send the
+      #    typed columns themselves — ClickHouse computes them.
+      #    server.address: combined format has no vhost. Set APACHE_SERVICE_HOST
+      #    (single-vhost hosts) or switch to vhost_combined and parse %v.
+      .LogAttributes = {
+        "client.address":              string(del(.host)) ?? "",
+        "user.name":                   user,
+        "http.request.method":         string(del(.method)) ?? "",
+        "url.path":                    string(del(.path)) ?? "",
+        "http.version":                string(del(.protocol)) ?? "",
+        "http.response.status_code":   to_string(status),
+        "http.response.body.size":     to_string(int(del(.size)) ?? 0),   # "-" -> 0
+        "http.request.header.referer": referer,
+        "user_agent.original":         string(del(.agent)) ?? "",
+        "server.address":              get_env_var("APACHE_SERVICE_HOST") ?? ""
+      }
+      # Latency: only if your LogFormat ends in %D (microseconds). parse_apache_log
+      # does not capture it; parse it from .Body and emit SECONDS (semconv unit):
+      #   us = parse_regex(.Body, r' (?P<us>\d+)$') ?? {}
+      #   if exists(us.us) { .LogAttributes."http.server.request.duration" = to_string((to_float(us.us) ?? 0.0) / 1000000.0) }
 
-      # 5. http_host: virtual host serving the request. Combined format has no
-      #    Host header field. Options: static value via APACHE_SERVICE_HOST env
-      #    var (single-vhost deployments), switch to vhost_combined LogFormat
-      #    (%v prefix) and parse it, or leave empty.
-      .http_host = get_env_var("APACHE_SERVICE_HOST") ?? ""
-
-      # 6. Service identity — shown in HyperDX service grouping.
+      # 5. Core OTel columns. Severity is derived from status (Apache has no level).
+      .Timestamp   = del(.timestamp)       # Vector timestamp type; serialized as ISO 8601
       .ServiceName = get_env_var("APACHE_SERVICE_NAME") ?? "apache"
-
-      # 7. Severity derived from HTTP status code (see common/COMMON.md §4).
-      #    VRL types .status as any after `. |= parsed`; coerce so the comparisons compile.
-      .status = int(.status) ?? 0
-      .SeverityText   = if .status >= 500 { "ERROR" }
-        else if .status >= 400 { "WARN" }
+      .SeverityText   = if status >= 500 { "ERROR" }
+        else if status >= 400 { "WARN" }
         else { "INFO" }
-      .SeverityNumber = if .status >= 500 { 17 }
-        else if .status >= 400 { 13 }
+      .SeverityNumber = if status >= 500 { 17 }
+        else if status >= 400 { 13 }
         else { 9 }
-
-      # 8. Trace context — empty defaults. Populate if Apache emits trace IDs
-      #    via mod_opentelemetry or similar.
+      # Trace context — populate if Apache emits trace IDs (mod_otel or similar).
       .TraceId    = ""
       .SpanId     = ""
       .TraceFlags = 0
 
-      # 9. Overflow attributes map.
-      .LogAttributes = {}
-
-      # 10. Remove Vector-internal fields not in the ClickHouse schema.
+      # 6. Remove Vector-internal fields not in the ClickHouse schema.
       del(.message)
       del(.source_type)
       del(.file)
 
 # -----------------------------------------------------------------------------
 # TRANSFORM (optional): GeoIP enrichment — identical pattern to clickstack-nginx.
-# See that skill's vector.yaml for the full commented block; same steps apply
-# here with target table logs.apache_access.
+# See that skill's vector.yaml for the commented enrichment_tables + geoip_enrich
+# block (writes the geo.* LogAttributes keys); copy it unchanged.
 # -----------------------------------------------------------------------------
 
 # -----------------------------------------------------------------------------

@@ -3,8 +3,9 @@
 --
 -- Mirrors ClickStack's documented otel_logs schema
 -- (https://clickhouse.com/docs/clickstack/ingesting-data/schemas, checked 2026-12-15):
--- same columns, codecs, alias columns, indexes, sort key and settings. Only the
--- table name and the TTL are parameters. Replace __TABLE__ with the table name
+-- same columns, codecs, alias columns, indexes, sort key and settings, plus ONE
+-- deliberate addition: idx_timestamp (see below). Only the table name and the TTL
+-- are parameters. Replace __TABLE__ with the table name
 -- (e.g. nginx_access, app_logs) before running.
 --
 -- Why one schema for every log type: Path B agents (Vector, Fluent Bit, Fluentd)
@@ -64,7 +65,15 @@ CREATE TABLE IF NOT EXISTS logs.__TABLE__
     INDEX idx_scope_attr_items  ScopeAttributeItems                 TYPE text(tokenizer = 'array'),
     INDEX idx_log_attr_key      mapKeys(LogAttributes)              TYPE text(tokenizer = 'array'),
     INDEX idx_log_attr_items    LogAttributeItems                   TYPE text(tokenizer = 'array'),
-    INDEX idx_lower_body        lower(Body)                         TYPE text(tokenizer = 'splitByNonAlpha')
+    INDEX idx_lower_body        lower(Body)                         TYPE text(tokenizer = 'splitByNonAlpha'),
+    -- Not in the ClickStack doc. On ClickHouse 26.8 a filter on raw Timestamp does
+    -- NOT prune through the toStartOfFiveMinutes(Timestamp) sort key; only a
+    -- toStartOfFiveMinutes(Timestamp) filter does. HyperDX adds that filter to its own
+    -- queries, but raw-SQL dashboard tiles, alerts and detection SQL don't, so they
+    -- would read whole day partitions. Measured on 20M rows: a 1-hour raw Timestamp
+    -- filter went from 2442/2442 to 4/2442 granules with this index. Same fix
+    -- RunReveal shipped for Harvey (~78x fewer rows read).
+    INDEX idx_timestamp         Timestamp                           TYPE minmax GRANULARITY 1
 )
 ENGINE = MergeTree
 PARTITION BY toDate(Timestamp)
