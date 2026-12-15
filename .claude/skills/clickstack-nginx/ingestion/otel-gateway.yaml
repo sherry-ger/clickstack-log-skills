@@ -233,6 +233,10 @@ exporters:
     sending_queue:
       enabled:  true
       storage:  file_storage   # disk-backed — survives restarts
+      # The queue holds 1000 requests by default; once full, new data is DROPPED
+      # ("sending queue is full") — seen on the traces gateway at 24h replay volume.
+      # Block instead: back-pressure pauses the receivers until ClickHouse catches up.
+      block_on_overflow: true
       batch:
         flush_timeout: 5s
         min_size: 100
