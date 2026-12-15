@@ -32,6 +32,7 @@ import random
 import time
 from dataclasses import dataclass
 
+from . import scenarios
 from .config import Config, Endpoint, load
 
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -115,8 +116,6 @@ class Generator:
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self.rng = random.Random(cfg.seed)
-        # Traces get their own RNG so enabling them never shifts the log streams.
-        self.trng = random.Random(cfg.seed * 1_000_003 + 7)
         self.requests: list[dict] = []  # trace candidates, in generation order
         self.start_ms = int(cfg.start.timestamp()) * 1000
         self.end_ms = int(cfg.end.timestamp()) * 1000
@@ -124,6 +123,7 @@ class Generator:
         self.users = self._make_users()
         self.ep_cum = self._cum([e.weight for e in cfg.endpoints])
         self.sessions: dict[tuple[str, int], str] = {}  # (user_id, day) → session_id
+        self.scenarios = scenarios.build(self)  # own RNGs; never draw from self.rng
 
     # ---------- helpers ----------
     @staticmethod
@@ -134,8 +134,8 @@ class Generator:
             out.append(acc)
         return out
 
-    def hex(self, nchars: int) -> str:
-        return f"{self.rng.getrandbits(nchars * 4):0{nchars}x}"
+    def hex(self, nchars: int, rng: random.Random | None = None) -> str:
+        return f"{(rng or self.rng).getrandbits(nchars * 4):0{nchars}x}"
 
     def ip_in(self, net: ipaddress.IPv4Network) -> str:
         # Skip network/broadcast addresses.
@@ -170,6 +170,21 @@ class Generator:
                                   self.ip_in(t.cidr), self.rng.choice(USER_AGENTS)))
         return users
 
+    # ---------- scenario hooks ----------
+    def version_at(self, ms: int) -> str:
+        for sc in self.scenarios:
+            v = sc.version_at(ms)
+            if v:
+                return v
+        return self.cfg.version
+
+    def apply_scenarios(self, ms: int, ep: Endpoint, status: int, dur: float) -> tuple[int, float, bool]:
+        slow_db = False
+        for sc in self.scenarios:
+            status, dur, slow = sc.affect(ms, ep, status, dur)
+            slow_db |= slow
+        return status, dur, slow_db
+
     # ---------- streams ----------
     def login(self, u: User, ms: int) -> str:
         """The day's first request triggers an SSO login just before it (sometimes after a
@@ -182,21 +197,40 @@ class Generator:
         at = ms - self.rng.randrange(5_000, 120_000)
         if self.rng.random() < self.cfg.login_failure_rate:
             reason = self.rng.choice(["bad_password", "bad_password", "mfa_timeout"])
-            self.emit("auth", at - self.rng.randrange(10_000, 40_000), dumps({
-                "timestamp": None, "level": "warn", "service": SERVICES["auth"], "event_type": "login",
-                "outcome": "failure", "reason": reason, "tenant_id": u.tenant_id,
-                "user_id": u.user_id, "username": u.username, "client_ip": u.ip,
-                "user_agent": u.ua, "mfa": "", "session_id": "",
-                "message": f"login failure {u.username} {reason}"}))
-        self.emit("auth", at, dumps({
-            "timestamp": None, "level": "info", "service": SERVICES["auth"], "event_type": "login",
-            "outcome": "success", "reason": "", "tenant_id": u.tenant_id, "user_id": u.user_id,
-            "username": u.username, "client_ip": u.ip, "user_agent": u.ua,
-            "mfa": self.rng.choice(["push", "totp"]), "session_id": sid,
-            "message": f"login success {u.username}"}))
+            self.auth_line(at - self.rng.randrange(10_000, 40_000), u, "failure", reason)
+        self.auth_line(at, u, "success", sid=sid, mfa=self.rng.choice(["push", "totp"]))
         return sid
 
+    def api_line(self, ms: int, u: User, ep: Endpoint, path: str, status: int, dur: float, sid: str,
+                 trace_id: str, span_id: str, req_id: str) -> None:
+        level = "error" if status >= 500 else ("warn" if status >= 400 else "info")
+        self.emit("api", ms, dumps({
+            "timestamp": None, "level": level, "service": SERVICES["api"], "version": self.version_at(ms),
+            "env": self.cfg.env, "trace_id": trace_id, "span_id": span_id, "request_id": req_id,
+            "tenant_id": u.tenant_id, "user_id": u.user_id, "session_id": sid,
+            "client_ip": u.ip, "method": ep.method, "endpoint": ep.path, "path": path,
+            "status": status, "duration_ms": dur, "message": f"{ep.method} {ep.path} {status}"}))
+
+    def edge_line(self, ms: int, ip: str, method: str, path: str, status: int, size: int, ua: str,
+                  referer: str = "https://app.example/") -> None:
+        self.emit("edge", ms, f'{ip} - - [{nginx_time(ms)}] "{method} {path} HTTP/1.1" '
+                              f'{status} {size} "{referer}" "{ua}"')
+
+    def auth_line(self, ms: int, u: User, outcome: str, reason: str = "", sid: str = "", mfa: str = "",
+                  user_id: str | None = None, tenant_id: str | None = None) -> None:
+        self.emit("auth", ms, dumps({
+            "timestamp": None, "level": "info" if outcome == "success" else "warn",
+            "service": SERVICES["auth"], "event_type": "login", "outcome": outcome, "reason": reason,
+            "tenant_id": u.tenant_id if tenant_id is None else tenant_id,
+            "user_id": u.user_id if user_id is None else user_id, "username": u.username,
+            "client_ip": u.ip, "user_agent": u.ua, "mfa": mfa, "session_id": sid,
+            "message": f"login {outcome} {u.username}" + (f" {reason}" if reason else "")}))
+
     def request(self, ms: int) -> None:
+        """One background API request. Scenario effects (deploy_spike, slow_endpoint) draw
+        from the scenario's own RNG, and a job suppressed by an injected 5xx still makes
+        its draws (dry run), so the main RNG stream, and therefore every line outside the
+        scenario windows, is identical to a run without scenarios."""
         cfg, rng = self.cfg, self.rng
         u = self.users[rng.randrange(len(self.users))]
         ep: Endpoint = cfg.endpoints[rng.choices(range(len(cfg.endpoints)), cum_weights=self.ep_cum)[0]]
@@ -210,32 +244,42 @@ class Generator:
         else:
             status = 201 if ep.method == "POST" else 200
         dur = round(self.lognormal_ms(ep.median_ms, ep.p99_ms), 1)
+        base_status = status
+        status, dur, slow_db = self.apply_scenarios(ms, ep, status, dur)
         trace_id, span_id, req_id = self.hex(32), self.hex(16), f"req_{self.hex(12)}"
-        level = "error" if status >= 500 else ("warn" if status >= 400 else "info")
-        self.emit("api", ms, dumps({
-            "timestamp": None, "level": level, "service": SERVICES["api"], "version": cfg.version,
-            "env": cfg.env, "trace_id": trace_id, "span_id": span_id, "request_id": req_id,
-            "tenant_id": u.tenant_id, "user_id": u.user_id, "session_id": sid,
-            "client_ip": u.ip, "method": ep.method, "endpoint": ep.path, "path": path,
-            "status": status, "duration_ms": dur, "message": f"{ep.method} {ep.path} {status}"}))
-        size = rng.randrange(80, 400) if status >= 400 else rng.randrange(200, 8000)
-        self.emit("edge", ms, f'{u.ip} - - [{nginx_time(ms)}] "{ep.method} {path} HTTP/1.1" '
-                              f'{status} {size} "https://app.example/" "{u.ua}"')
+        self.api_line(ms, u, ep, path, status, dur, sid, trace_id, span_id, req_id)
+        # Drawn from the pre-scenario status: randrange over different ranges consumes
+        # different amounts of RNG state, so drawing on the injected status would shift
+        # every later line. An injected error maps the size into the error-page range.
+        size = rng.randrange(80, 400) if base_status >= 400 else rng.randrange(200, 8000)
+        if status >= 400 and base_status < 400:
+            size = 80 + size % 320
+        self.edge_line(ms, u.ip, ep.method, path, status, size, u.ua)
         if rng.random() < cfg.static_per_request:
             sm = ms + rng.randrange(50, 1500)
             st = rng.choice([200, 200, 200, 304])
-            self.emit("edge", sm, f'{u.ip} - - [{nginx_time(sm)}] "GET {rng.choice(STATIC)} HTTP/1.1" '
-                                  f'{st} {0 if st == 304 else rng.randrange(1000, 90000)} "https://app.example/" "{u.ua}"')
-        job = self.job(ep.job, u, trace_id, req_id, ms + int(dur)) if ep.job and status < 400 else None
+            self.edge_line(sm, u.ip, "GET", rng.choice(STATIC), st,
+                           0 if st == 304 else rng.randrange(1000, 90000), u.ua)
+        job = None
+        if ep.job and base_status < 400:
+            job = self.job(ep.job, u, trace_id, req_id, ms + int(dur), dry=status >= 400)
         self.requests.append({"ms": ms, "dur": dur, "ep": ep, "path": path, "status": status, "u": u,
-                              "trace_id": trace_id, "span_id": span_id, "req_id": req_id, "job": job})
+                              "trace_id": trace_id, "span_id": span_id, "req_id": req_id, "job": job,
+                              "slow_db": slow_db, "force": False})
 
-    def job(self, name: str, u: User, trace_id: str, req_id: str, queued_ms: int) -> dict:
+    def job(self, name: str, u: User, trace_id: str, req_id: str, queued_ms: int,
+            rng: random.Random | None = None, dry: bool = False, failed: bool | None = None) -> dict | None:
+        """Queue → start → finish lines sharing the request's trace_id. `dry` makes the same
+        RNG draws but writes nothing (keeps the stream aligned); `failed` forces the outcome."""
+        rng = rng or self.rng
         jt = self.cfg.jobs[name]
-        job_id, span_id = f"job_{self.hex(12)}", self.hex(16)
-        wait = round(self.rng.lognormvariate(math.log(jt.wait_median_ms), 0.6), 1)
-        run = round(self.rng.lognormvariate(math.log(jt.run_median_ms), 0.5), 1)
-        failed = self.rng.random() < jt.fail_rate
+        job_id, span_id = f"job_{self.hex(12, rng)}", self.hex(16, rng)
+        wait = round(rng.lognormvariate(math.log(jt.wait_median_ms), 0.6), 1)
+        run = round(rng.lognormvariate(math.log(jt.run_median_ms), 0.5), 1)
+        drawn_failed = rng.random() < jt.fail_rate
+        if dry:
+            return None
+        failed = drawn_failed if failed is None else failed
         base = {"timestamp": None, "level": "info", "service": SERVICES["jobs"],
                 "version": self.cfg.version, "env": self.cfg.env, "trace_id": trace_id,
                 "span_id": span_id, "job_id": job_id, "job_type": name, "queue": jt.queue,
@@ -265,17 +309,24 @@ class Generator:
     def traces(self) -> None:
         """One OTLP JSON line per kept request: root SERVER span (= the api log line's
         span_id), a db CLIENT child, and for queued jobs a PRODUCER enqueue span plus the
-        worker's CONSUMER span (= the job log lines' span_id)."""
-        cfg, rng = self.cfg, self.trng
-        self.kept = {"error": 0, "slow": 0, "sampled": 0}
+        worker's CONSUMER span (= the job log lines' span_id).
+
+        Each trace's sampling draw and span details come from an RNG seeded by its own
+        trace_id, so whether one trace is kept can never change another."""
+        cfg = self.cfg
+        self.kept = {"error": 0, "slow": 0, "sampled": 0, "scenario": 0}
         self.n_spans = 0
         for r in self.requests:
             ep, job = r["ep"], r["job"]
-            if r["status"] >= 500 or (job and job["failed"]):
+            rng = random.Random(r["trace_id"])
+            sampled = rng.random() < cfg.trace_sample_rate  # always drawn: fixed draw order
+            if r["force"]:
+                reason, rate = "scenario", 1
+            elif r["status"] >= 500 or (job and job["failed"]):
                 reason, rate = "error", 1
             elif r["dur"] >= self.p95_ms(ep):
                 reason, rate = "slow", 1
-            elif rng.random() < cfg.trace_sample_rate:
+            elif sampled:
                 reason, rate = "sampled", round(1 / cfg.trace_sample_rate)
             else:
                 continue
@@ -306,15 +357,16 @@ class Generator:
             segs = [p for p in ep.path.split("/") if p and not p.startswith("{") and p not in ("v1", "export")]
             table = "users" if segs == ["me"] else "_".join(segs)
             op = DB_OP.get(ep.method, "SELECT")
-            frac = rng.uniform(0.3, 0.7)
-            d0 = t0 + int((t1 - t0) * rng.uniform(0.05, 0.95 - frac))
-            api.append(span(self.thex(16), root, f"{op} hr.{table}", "client", d0, d0 + int((t1 - t0) * frac), {
+            # slow_endpoint scenario: the db call is where the time goes.
+            frac = rng.uniform(0.85, 0.95) if r["slow_db"] else rng.uniform(0.3, 0.7)
+            d0 = t0 + int((t1 - t0) * rng.uniform(0.02, 0.98 - frac))
+            api.append(span(self.hex(16, rng), root, f"{op} hr.{table}", "client", d0, d0 + int((t1 - t0) * frac), {
                 "db.system.name": "postgresql", "db.namespace": "hr", "db.operation.name": op,
                 "db.collection.name": table, "server.address": "pg-primary.internal.example"}))
             worker = []
             if job:
                 q_end = job["queued_ms"] * 1_000_000
-                enq = self.thex(16)
+                enq = self.hex(16, rng)
                 msg = {"messaging.system": "rabbitmq", "messaging.destination.name": job["queue"],
                        "messaging.message.id": job["job_id"]}
                 api.append(span(enq, root, f"publish {job['queue']}", "producer",
@@ -327,17 +379,15 @@ class Generator:
                                         "job.type": job["name"], "job.id": job["job_id"],
                                         "tenant.id": u.tenant_id, "user.id": u.user_id},
                                        error="job failed" if job["failed"] else ""))
-            res = [(SERVICES["api"], api)] + ([(SERVICES["jobs"], worker)] if worker else [])
+            res = [(SERVICES["api"], api, self.version_at(r["ms"]))] + \
+                  ([(SERVICES["jobs"], worker, cfg.version)] if worker else [])
             line = {"resourceSpans": [
-                {"resource": {"attributes": attrs({"service.name": svc, "service.version": cfg.version,
+                {"resource": {"attributes": attrs({"service.name": svc, "service.version": ver,
                                                    "deployment.environment.name": cfg.env})},
                  "scopeSpans": [{"scope": {"name": "loggen", "version": cfg.version}, "spans": spans}]}
-                for svc, spans in res]}
+                for svc, spans, ver in res]}
             self.out["spans"].append((r["ms"], dumps(line)))
             self.n_spans += len(api) + len(worker)
-
-    def thex(self, nchars: int) -> str:
-        return f"{self.trng.getrandbits(nchars * 4):0{nchars}x}"
 
     # ---------- driver ----------
     def run(self) -> None:
@@ -353,6 +403,8 @@ class Generator:
             for _ in range(self.count(cfg.bot_per_min * frac)):
                 self.bot(rng.randrange(t0, t1))
             t0 = t1
+        for sc in self.scenarios:  # attack + decoy events, after the background
+            sc.generate()
         self.traces()
 
     def write(self, out_dir: str) -> dict:
@@ -386,7 +438,10 @@ class Generator:
             "services": {k: SERVICES[k] for k in files},
             "traces": {"count": len(self.out["spans"]), "kept": self.kept,
                        "sample_rate": self.cfg.trace_sample_rate},
-            "scenarios": [], "expected_detections": [],  # filled by J5
+            "scenarios": [sc.truth() for sc in self.scenarios],
+            "expected_detections": [d for sc in self.scenarios for d in sc.detections()],
+            "expected_non_detections": [d for sc in self.scenarios
+                                        for d in getattr(sc, "non_detections", list)()],
         }
         with open(os.path.join(out_dir, "ground_truth.json"), "w", newline="\n") as f:
             json.dump(truth, f, indent=2, sort_keys=True)

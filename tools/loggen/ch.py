@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import json
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -41,12 +42,21 @@ class CH:
 
     def query(self, sql: str, **settings) -> str:
         url = self.url + ("?" + urllib.parse.urlencode(settings) if settings else "")
-        req = urllib.request.Request(url, data=sql.encode(), method="POST")
-        req.add_header("Authorization", self._auth)
-        try:
-            return urllib.request.urlopen(req, timeout=300).read().decode()
-        except urllib.error.HTTPError as e:
-            raise RuntimeError(f"ClickHouse {e.code}: {e.read().decode()[:600]}") from None
+        # Every call opens a new TLS connection, and now and then one is cut mid-handshake
+        # (SSL UNEXPECTED_EOF). Retry those only for statements that are safe to repeat;
+        # an INSERT whose first attempt landed server-side would be counted twice.
+        retries = 3 if sql.lstrip()[:6].upper() in ("SELECT", "DELETE") else 0
+        for attempt in range(retries + 1):
+            req = urllib.request.Request(url, data=sql.encode(), method="POST")
+            req.add_header("Authorization", self._auth)
+            try:
+                return urllib.request.urlopen(req, timeout=300).read().decode()
+            except urllib.error.HTTPError as e:
+                raise RuntimeError(f"ClickHouse {e.code}: {e.read().decode()[:600]}") from None
+            except (urllib.error.URLError, ConnectionError) as e:
+                if attempt == retries:
+                    raise
+                time.sleep(2 ** attempt)
 
     def rows(self, sql: str, **settings) -> list[list]:
         # JSON, not TabSeparated: TSV escapes quotes and backslashes, which corrupts SQL

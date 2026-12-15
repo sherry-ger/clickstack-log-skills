@@ -6,6 +6,7 @@ Run standalone to print a parsed summary:
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
 import sys
 from dataclasses import dataclass, field
@@ -96,6 +97,10 @@ def load(path: str, seed: int | None = None, end: str | None = None,
     """CLI values override the file's seed/end/duration."""
     with open(path) as f:
         raw = yaml.safe_load(f)
+    if raw.get("extends"):
+        # `extends: other.yaml` (relative to this file): this file's top-level keys win.
+        with open(os.path.join(os.path.dirname(path), raw.pop("extends"))) as f:
+            raw = {**yaml.safe_load(f), **raw}
     rate = raw.get("rate", {})
     diurnal = [float(x) for x in rate.get("diurnal", [1.0] * 24)]
     if len(diurnal) != 24:

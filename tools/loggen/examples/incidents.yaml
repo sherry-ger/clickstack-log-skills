@@ -1,0 +1,32 @@
+# Baseline traffic + the three planted incidents (task J5). Offsets are "how long before
+# --end the scenario starts"; with the default 24h window ending at 12:00 UTC they land at
+# 06:00 (attack, quiet hours), 08:00 (deploy) and 09:30 (slow endpoint).
+# All IPs are RFC 5737 and outside every tenant CIDR and the background bot CIDR.
+extends: baseline.yaml
+
+scenarios:
+  - name: deploy_spike
+    offset: 4h
+    duration: 20m
+    version: "2026.12.2"            # api-gateway version during the spike; rolled back after
+    error_rate: 0.3                 # share of targeted requests that return 5xx
+    endpoints: ["GET /v1/employees", "GET /v1/employees/{id}", "PATCH /v1/employees/{id}"]
+
+  - name: slow_endpoint
+    offset: 150m
+    duration: 45m
+    endpoint: "GET /v1/payroll/runs"
+    factor: 8                       # latency multiplier (±20%), spent in the db child span
+
+  - name: account_takeover_exfil
+    offset: 6h
+    attacker_ip: 203.0.113.200
+    tenant: tnt_harborlane          # its admin is the compromised account
+    stuffing_minutes: 8
+    attempts: 400                   # failed logins in the burst
+    usernames: 150                  # distinct usernames tried (real + invented)
+    exfil_requests: 80              # bank/PII reads after the takeover
+    crawler: {ip: 192.0.2.200, requests: 2400}                  # decoy: 30 min, all 200s, no auth
+    # decoy: office NAT. 24 failures (≥ 20, trips a naive per-IP threshold) but success
+    # ratio 80/104 = 0.77, far from stuffing's ~1.0 failure ratio
+    nat: {ip: 198.51.100.200, tenant: tnt_brightpath, logins: 80, failures: 24}

@@ -52,8 +52,8 @@ api-gateway  SERVER   "POST /v1/time_off"        span_id = the api log line's sp
   every request slower than its endpoint's p95. All other requests are sampled at
   `traces.sample_rate` (baseline 0.05), and their spans carry `SampleRate = 20`. The
   `otel_traces` source uses that column, so HyperDX counts and averages scale back up.
-- Trace decisions use a second seeded RNG, so adding traces leaves the four log files
-  byte-identical. A trace whose request is still in flight at `end` is dropped. A worker
+- Each trace's sampling draw and span details use an RNG seeded by its own trace_id.
+  Traces never touch the log streams, and one trace being kept can't change another. A trace whose request is still in flight at `end` is dropped. A worker
   span is dropped if its job hasn't finished by `end`, the same rule as the job log lines.
 - `counts.spans` in ground_truth.json is the number of spans, i.e. the expected rows in
   `otel_traces`. `traces` gives the trace count and the kept-reason breakdown.
@@ -109,4 +109,42 @@ CLICKHOUSE_HOST=... CLICKHOUSE_ADMIN_PASSWORD=... .venv/bin/python -m tools.logg
 - Don't run cleanup while agents write to the same tables and days, and only for days
   inside the base tables' 30-day TTL (it refuses older windows).
 
-Scenarios and `verify.py` come in J5.
+## Scenarios and verify (J5)
+
+```bash
+.venv/bin/python -m tools.loggen --config tools/loggen/examples/incidents.yaml --end 2026-12-15T12:00:00Z
+.venv/bin/python -m tools.loggen.load    --run out/loggen
+.venv/bin/python -m tools.loggen.verify  --run out/loggen   # exit 1 if any check fails
+.venv/bin/python -m tools.loggen.cleanup --run out/loggen
+```
+
+`incidents.yaml` is `extends: baseline.yaml` plus three scenarios. Each one starts `offset`
+before `--end` (default 24 h window ending 12:00 UTC: attack 06:00, deploy 08:00, slow
+09:30). `python -m tools.loggen.scenarios <config>` prints the timeline.
+
+| Scenario | What is planted |
+|---|---|
+| `deploy_spike` | api-gateway runs `version` for `duration`, then rolls back. Targeted endpoints return 5xx at `error_rate` during that time. |
+| `slow_endpoint` | One endpoint is `factor`× slower (±20%) for `duration`. The time is spent in its db child span. |
+| `account_takeover_exfil` | 1. `attempts` failed logins from `attacker_ip` over 8 min, across `usernames` real and invented usernames (plus edge 401s on `/sso/login`). 2. +20 s: one success for the tenant admin, from an IP the admin has never used. 3. +1 min: `exfil_requests` bank/employee reads over 10 min on that session. 4. +30 s: `POST /v1/payroll/reports/export`, whose `payroll_report_export` job shares the request's trace_id. |
+| decoy: crawler | `requests` edge hits from one IP over 30 min around the attack. All 200, no auth events. |
+| decoy: NAT | `logins` successful logins by one tenant's real users from one IP, with exactly `failures` failures: enough to trip a naive per-IP threshold, at a 0.77 success ratio. |
+
+- **Isolation:** every scenario draws only from its own RNG. Every background line outside
+  the scenario windows is identical to the same seed without scenarios. This was checked
+  line by line: the only differing lines are in a window, carry a scenario IP, or are jobs
+  of a request inside the spike window.
+- **ground_truth.json:** gains `scenarios` (windows, planted counts, attacker/user/session,
+  export request/trace/job ids, decoy counts), `expected_detections` (what J8's rules and
+  J6's alert must find) and `expected_non_detections` (the two decoys). The same seed
+  gives an identical file.
+- **verify.py:** runs SQL against the live tables, scoped to the run. It asserts the exact
+  planted counts plus the spec thresholds:
+  - spike 5xx ≥ 0.8 × `error_rate` inside the window, < 1% outside it;
+  - the new version is present exactly inside the window;
+  - slow p95 inside ≥ factor/2 × outside, and no other hour > 2×;
+  - attacker failures and distinct usernames match the plant, with exactly 1 admin success
+    from a new IP;
+  - the export job shares the request's trace_id, and the trace is in `otel_traces`;
+  - crawler: 0 auth events; NAT: ratio ≥ 0.7.
+- Only scenario logins write `/sso/login` edge lines; background SSO logins have none.

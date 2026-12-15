@@ -55,6 +55,9 @@ exporters:
     sending_queue:
       enabled:  true
       storage:  file_storage         # disk-backed — survives restarts
+      # Each OTLP JSON line is one request; a large file overflows the default 1000-request
+      # queue, and overflow is DROPPED ("sending queue is full"). Files can wait: block.
+      block_on_overflow: true
       batch:
         flush_timeout: 5s
         min_size: 1000
