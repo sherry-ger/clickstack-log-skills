@@ -1,5 +1,5 @@
 # =============================================================================
-# vector.yaml — Wire-protocol syslog ingestion for ClickStack (Path B)
+# vector.yaml — Wire-protocol syslog ingestion for ClickStack → logs.syslog
 # =============================================================================
 #
 # For the SSH Auth sub-variant (tailing /var/log/auth.log directly, no network
@@ -45,10 +45,9 @@
 # and prefer TLS (see the README's "Network exposure" section). Port 6514 is
 # the IANA syslog-over-TLS port, but this listener is plaintext unless TLS is set.
 #
-# LIVE-VALIDATED on Vector 0.64.0 (2026-12-14, prompt_plan.md I4): ran as clickstack_ingest,
-# RFC 3164 (with and without [pid], user and local0 facilities) and RFC 5424
-# (with structured data) lines sent over TCP landed in logs.syslog with correct
-# facility/severity/priority/structured_data and Timestamp.
+# LIVE-VALIDATED 2026-12-15 (K4) as clickstack_ingest, writing LogAttributes into the
+# canonical logs.syslog: Vector 0.64. 20 RFC 3164 + 3 RFC 5424 lines
+# over TCP gave typed columns identical to Fluent Bit, Fluentd and the OTel Collector.
 # =============================================================================
 
 data_dir: "/var/lib/vector"
@@ -138,9 +137,23 @@ transforms:
       # 6. Service identity — shown in HyperDX service grouping.
       .ServiceName = get_env_var("SYSLOG_SERVICE_NAME") ?? "syslog"
 
-      # 7. Overflow attributes map — unused for wire-protocol syslog (all
-      #    fields have dedicated columns).
-      .LogAttributes = {}
+      # 7. Every parsed field goes into LogAttributes (string values) under the
+      #    syslog-native keys listed in schema/custom_table.sql; ClickHouse derives
+      #    the typed columns (hostname, appname, severity_code, ...) from them.
+      #    Never send the typed columns themselves. `?? ""` because del() returns
+      #    `any` (procid is an int, msgid/structured fields may be absent).
+      .LogAttributes = {
+        "hostname":        to_string(del(.hostname)) ?? "",
+        "appname":         to_string(del(.appname)) ?? "",
+        "procid":          to_string(del(.procid)) ?? "",
+        "msgid":           to_string(del(.msgid)) ?? "",
+        "facility":        to_string(del(.facility)) ?? "",
+        "facility_code":   to_string(del(.facility_code)) ?? "0",
+        "priority":        to_string(del(.priority)) ?? "0",
+        "severity_code":   to_string(del(.severity_code)) ?? "6",
+        "structured_data": to_string(del(.structured_data)) ?? "",
+        "message":         to_string(del(.message)) ?? ""
+      }
 
       # 8. Remove Vector-internal / already-consumed fields.
       del(.source_type)

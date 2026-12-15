@@ -2,7 +2,7 @@
 -- rollup_mvs.sql — Materialized views for logs.syslog
 -- =============================================================================
 -- Run AFTER custom_table.sql (logs.syslog must exist first).
--- Creates 6 MVs: 2 metadata rollups (HyperDX autocomplete) + 4 analytical.
+-- Creates 7 MVs: 2 metadata rollups (HyperDX autocomplete) + 4 analytical + 1 IP hunting rollup.
 -- Same pattern as clickstack-nginx / clickstack-apache rollup_mvs.sql.
 --
 -- Analytical rollups follow ClickStack's MV registration convention verified
@@ -250,6 +250,48 @@ GROUP BY Timestamp, hostname, appname;
 
 
 -- =============================================================================
+-- IP hunting rollup: syslog_ip_hourly (RunReveal's design) — SSH source IPs
+-- One row per (client_ip, hour, ServiceName). Sorted by client_ip, so "every hour
+-- this IP / CIDR was seen" is a primary-key range read, not a scan of the log table:
+--   WITH IPv4CIDRToRange(toIPv4('203.0.113.0'), 24) AS r
+--   SELECT Timestamp, sum(count) FROM logs.syslog_ip_hourly
+--   WHERE client_ip BETWEEN toIPv6(r.1) AND toIPv6(r.2) GROUP BY Timestamp ORDER BY Timestamp;
+-- Then read the raw rows for only those hours (see README "IP hunting").
+-- Keeps 90 days, longer than the 30-day log TTL, so the "when was it seen" answer
+-- outlives the raw rows. Change the TTL to your hunting window.
+-- Follows the MV registration convention (Timestamp bucket, count as
+-- SimpleAggregateFunction(sum, UInt64), AggregatingMergeTree). Rows with no
+-- parseable IP (client_ip = ::) are skipped.
+-- =============================================================================
+
+CREATE TABLE IF NOT EXISTS logs.syslog_ip_hourly
+(
+    client_ip    IPv6,
+    Timestamp    DateTime,
+    ServiceName  LowCardinality(String),
+    count        SimpleAggregateFunction(sum, UInt64)
+)
+ENGINE = AggregatingMergeTree
+PARTITION BY toYYYYMM(Timestamp)
+ORDER BY (client_ip, Timestamp, ServiceName)
+TTL Timestamp + INTERVAL 90 DAY
+SETTINGS ttl_only_drop_parts = 1;
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS logs.syslog_ip_hourly_mv
+TO logs.syslog_ip_hourly
+DEFINER = clickstack_mv_definer SQL SECURITY DEFINER
+AS
+SELECT
+    client_ip,
+    toStartOfHour(Timestamp) AS Timestamp,
+    ServiceName,
+    count()                  AS count
+FROM logs.syslog
+WHERE client_ip != toIPv6('::')
+GROUP BY client_ip, Timestamp, ServiceName;
+
+
+-- =============================================================================
 -- Verification query — run after applying this file:
 -- =============================================================================
 -- SELECT name, engine
@@ -265,6 +307,8 @@ GROUP BY Timestamp, hostname, appname;
 --   syslog_errors_per_min_mv        Materialized View
 --   syslog_events_per_min           AggregatingMergeTree
 --   syslog_events_per_min_mv        Materialized View
+--   syslog_ip_hourly                AggregatingMergeTree
+--   syslog_ip_hourly_mv             Materialized View
 --   syslog_key_rollup_15m           SummingMergeTree
 --   syslog_key_rollup_15m_mv        Materialized View
 --   syslog_kv_rollup_15m            SummingMergeTree

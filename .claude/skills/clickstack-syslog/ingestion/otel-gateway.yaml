@@ -1,27 +1,28 @@
 # =============================================================================
-# otel-gateway.yaml — Syslog ingestion for ClickStack (Path C: OTel Collector
-# gateway, per-log-type dedicated table)
+# otel-gateway.yaml — Syslog (+ SSH auth.log) ingestion for ClickStack via an
+# OTel Collector (otelcol-contrib clickhouse exporter) into logs.syslog
 # =============================================================================
 #
-# PATH C vs PATH A vs PATH B:
-#   Path A (shelved, see spec.md §2): OTel Collector -> ClickStack's managed
-#     OTLP endpoint -> shared otel_logs table. Rejected — every log type in
-#     one table. ingestion/otel-collector.yaml is that shelved draft.
-#   Path B (vector.yaml + vector-ssh-auth.yaml): Vector -> logs.syslog, typed
-#     columns.
-#   Path C (this file): OTel Collector -> its own `clickhouse` exporter ->
-#     logs.syslog_otel_logs, a table dedicated to syslog only. Same
-#     Body/LogAttributes-map shape as otel_logs, but not shared with any other
-#     log type.
+# Every agent in this directory (vector.yaml, vector-ssh-auth.yaml,
+# fluent-bit.conf, fluentd.conf, this file) writes the SAME table, logs.syslog,
+# which uses ClickStack's canonical otel_logs schema
+# (common/schema/otel_logs_base.sql) plus typed MATERIALIZED columns
+# (schema/custom_table.sql). The exporter writes Body + LogAttributes; this file
+# only has to emit the syslog-native keys listed in custom_table.sql (hostname,
+# appname, procid, msgid, facility, facility_code, priority, severity_code,
+# structured_data, message). The typed columns are computed by ClickHouse.
 #
 # Collector distribution: otelcol-contrib required (syslog + file_log
 #   receivers, routing connector, clickhouse exporter, and file_storage
-#   extension are all contrib-only). Validated against 0.167.0 (re-validated 2026-12-14).
+#   extension are all contrib-only). LIVE-VALIDATED 2026-12-15 (K4) on 0.167.0:
+#   RFC 3164, RFC 5424 and auth.log typed columns identical to the other agents.
+#   Absent keys (msgid, structured_data, procid) are omitted rather than "";
+#   the columns read '' either way.
 #
-# TWO PIPELINES, ONE TABLE — mirroring Path B's two Vector configs:
+# TWO PIPELINES, ONE TABLE — mirroring the two Vector configs:
 #
 #   syslog receiver (tcp)  → transform/syslog → resource/syslog ─┐
-#                                                                ├→ routing ─(ok)──→ clickhouse → logs.syslog_otel_logs
+#                                                                ├→ routing ─(ok)──→ clickhouse → logs.syslog
 #   file_log receiver      → transform/ssh    → resource/ssh    ─┘         └─(bad)→ file → dead letter
 #     (/var/log/auth.log)
 #
@@ -30,7 +31,7 @@
 #   daemon writes it without one) and the syslog receiver rejects those lines
 #   outright with "expecting a priority value within angle brackets" —
 #   confirmed live 2026-07-30. Hence a separate file_log pipeline, exactly as
-#   Path B needs a separate vector-ssh-auth.yaml.
+#   Vector needs a separate vector-ssh-auth.yaml.
 #
 #   ServiceName distinguishes them ('syslog' vs 'ssh-auth'), which is also the
 #   table's second ORDER BY component, so the two cluster apart on disk.
@@ -40,8 +41,7 @@
 # re-confirmed on 0.167.0 2026-12-14: severity derivation from PRI, the
 # facility / facility_code swap, and procid all still map as described below)
 # -----------------------------------------------------------------------------
-# The Path A draft (ingestion/otel-collector.yaml) guessed at the syslog
-# receiver's output and said so in its own header. It was checked here by
+# The receiver's real output was checked here by
 # running the receiver with a `debug` exporter and reading the real attribute
 # set, on both protocols, rather than carrying the guesses forward. Findings —
 # four of them differ from that draft:
@@ -50,9 +50,9 @@
 #      `msgid`. The draft's defensive both-spellings renaming was unnecessary
 #      but harmless; this file renames one way, from the confirmed name.
 #   2. `facility` is the NUMERIC code (Int) and `facility_text` is the NAME
-#      (Str, e.g. "auth", "local0"). Path B's columns are the other way round:
+#      (Str, e.g. "auth", "local0"). the table's keys are the other way round:
 #      `facility` = name, `facility_code` = number. So the two are SWAPPED
-#      below to match Path B's naming. `facility_text` did not appear in the
+#      below to match the table's naming. `facility_text` did not appear in the
 #      draft at all.
 #   3. `severity_code` IS NOT EMITTED — the draft's fear was correct, and its
 #      `set(attributes["severity_code"], 6)` fallback would have labelled every
@@ -64,7 +64,7 @@
 #      names and OTel syslog numbers — e.g. "crit"/18, "notice"/10. These
 #      CONFLICT with this project's common/COMMON.md §4 convention ("ERROR"/17,
 #      "INFO"/9) that every other skill and table follows. They are overridden
-#      below from severity_code, so this table's severity values match Path B's
+#      below from severity_code, so severity values match the other agents'
 #      and stay comparable across skills.
 #
 # Also observed:
@@ -85,7 +85,7 @@
 # -----------------------------------------------------------------------------
 # !! REPLAYING OLD LOGS SILENTLY DESTROYS THEM — read before backfilling !!
 # -----------------------------------------------------------------------------
-# Combine the back-dating above with logs.syslog_otel_logs' 30-day TTL and you
+# Combine the back-dating above with logs.syslog's 30-day TTL and you
 # get silent, total data loss with NO error at any layer.
 #
 # Observed live 2026-07-30, replaying test/sample_syslog.log ("Dec 10" lines):
@@ -102,7 +102,7 @@
 # So: any archive or fixture replay whose timestamps are older than the TTL
 # vanishes, and every success metric you'd normally check says it worked. If you
 # need to backfill historical syslog, raise or drop the TTL on
-# logs.syslog_otel_logs FIRST, ingest, then reinstate it. When smoke-testing
+# logs.syslog FIRST, ingest, then reinstate it. When smoke-testing
 # this config, generate fixture lines dated today rather than replaying the
 # committed samples as-is.
 #
@@ -124,9 +124,9 @@
 #   SSH_AUTH_LOG_PATH    default /var/log/auth.log (use /var/log/secure on RHEL)
 #   SSH_SERVICE_NAME     default ssh-auth
 #
-# PREREQUISITE: logs.syslog_otel_logs must already exist —
+# PREREQUISITE: logs.syslog must already exist —
 # create_schema: false means the exporter will NOT create it and hard-fails at
-# startup on a missing or mismatched table. Run schema/otel_gateway_table.sql first.
+# startup on a missing or mismatched table. Run the Step 3 schema files first.
 # =============================================================================
 
 extensions:
@@ -232,14 +232,14 @@ processors:
           - set(attributes["severity_code"], attributes["priority"] - attributes["_fac8"]) where attributes["_fac8"] != nil
           - delete_key(attributes, "_fac8")
 
-          # --- facility: swap to Path B's naming --------------------------
+          # --- facility: swap to the table's naming --------------------------
           # Receiver: facility=Int code, facility_text=name.
-          # Path B:   facility_code=Int code, facility=name.
+          # Table:    facility_code=Int code, facility=name.
           - set(attributes["facility_code"], attributes["facility"]) where attributes["facility"] != nil
           - set(attributes["facility"], attributes["facility_text"]) where attributes["facility_text"] != nil
           - delete_key(attributes, "facility_text")
 
-          # --- snake_case -> Path B column names -------------------------
+          # --- snake_case -> table key names -------------------------
           - set(attributes["procid"], attributes["proc_id"]) where attributes["proc_id"] != nil
           - delete_key(attributes, "proc_id")
           - set(attributes["msgid"], attributes["msg_id"]) where attributes["msg_id"] != nil
@@ -277,7 +277,7 @@ processors:
   # severity_code is derived FROM the heuristic (4=WARNING, 6=INFO), never left
   # at 0: 0 is EMERG on the real syslog scale, so a hardcoded 0 would
   # misclassify every SSH event as an emergency in the severity KPIs. This bug
-  # was caught on Path B during live validation (prompt_plan.md D2) — carrying
+  # was caught on the Vector path during live validation (prompt_plan.md D2) — carrying
   # the fix forward here rather than repeating it.
   # ---------------------------------------------------------------------------
   transform/ssh:
@@ -328,7 +328,7 @@ connectors:
   #
   # `condition` (not the deprecated `statement`) with a context-qualified path
   # — a bare attributes[...] path fails OTTL context inference ("unable to
-  # infer a valid context"). Confirmed on nginx's Path C config, 2026-07-15.
+  # infer a valid context"). Confirmed on nginx's collector config, 2026-07-15.
   routing:
     default_pipelines: [logs/main]
     error_mode: ignore
@@ -340,18 +340,16 @@ connectors:
 # EXPORTERS
 # =============================================================================
 exporters:
-  # Path C — this project's own dedicated table, NOT the shared otel_logs.
-  # create_schema: false — the table already exists (schema/otel_gateway_table.sql);
-  # this project owns its indexes/TTL/partitioning, not the exporter's default DDL.
-  # HTTPS on 8443, the same interface mcp-clickhouse uses — the native
-  # tcp://clickhouse:// protocol is not needed (confirmed on nginx, 2026-07-15).
+  # logs.syslog, the same table the other agents write — NOT the shared otel_logs.
+  # create_schema: false — the table is created from common/schema/otel_logs_base.sql
+  # + schema/custom_table.sql; this project owns its indexes/TTL/ORDER BY.
   clickhouse:
     endpoint: https://${env:CLICKHOUSE_HOST}:8443
     username: ${env:CLICKHOUSE_USER}
     password: ${env:CLICKHOUSE_PASSWORD}
     database: logs
     create_schema: false
-    logs_table_name: syslog_otel_logs
+    logs_table_name: syslog
     timeout: 5s
     sending_queue:
       enabled:  true
@@ -368,7 +366,7 @@ exporters:
   # Dead letter: unparseable lines, raw Body intact, as OTLP JSON. A local
   # file, not a table — so no ClickStack tile or alert can be built over it.
   # Monitor via the collector's own telemetry instead; see
-  # mcp/otel_gateway_alerts.json for the Prometheus rule.
+  # mcp/alerts.json for the Prometheus rule.
   file/dead_letter:
     path: /var/log/otelcol/syslog_dead_letter.json
     rotation:
@@ -409,7 +407,7 @@ service:
     metrics:
       # Current-generation structure. The `address:` shorthand is
       # deprecated/invalid on this version ("has invalid keys: address") —
-      # confirmed on nginx's Path C config, 2026-07-15.
+      # confirmed on nginx's collector config, 2026-07-15.
       readers:
         - pull:
             exporter:

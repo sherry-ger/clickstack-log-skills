@@ -1,5 +1,5 @@
 # =============================================================================
-# vector-ssh-auth.yaml — SSH Auth log ingestion for ClickStack (Path B, sub-variant)
+# vector-ssh-auth.yaml — SSH auth.log ingestion for ClickStack → logs.syslog
 # =============================================================================
 #
 # Same target table as vector.yaml (logs.syslog) — NO schema changes for this
@@ -45,10 +45,10 @@
 # previous year read at year-boundary (e.g. replaying an old log file in
 # January). Acceptable for live tailing; be aware when re-ingesting archives.
 #
-# LIVE-VALIDATED on Vector 0.64.0 (2026-12-14, prompt_plan.md I4): ran as clickstack_ingest,
-# 20 lines of sample_logs/SSH.log landed in logs.syslog with correct Timestamp,
-# hostname/appname/procid and WARN/INFO severity; a non-syslog line went to the
-# dead-letter file.
+# LIVE-VALIDATED 2026-12-15 (K4) as clickstack_ingest, writing LogAttributes into the
+# canonical logs.syslog: Vector 0.64. 300 auth.log lines gave typed
+# columns (incl. ssh_auth_result/ssh_user/client_ip) identical to the OTel Collector's
+# file_log pipeline and matching a Python ground truth; a garbage line went to the dead letter.
 # =============================================================================
 
 data_dir: "/var/lib/vector"
@@ -108,35 +108,39 @@ transforms:
       del(.ts)
 
       # 4. Fields absent from this format entirely — wire-protocol-only columns.
-      .facility = ""
-      .facility_code = 0
-      .priority = 0
-      .structured_data = ""
-      .msgid = ""
-      .procid = string(.procid) ?? ""   # null when the line has no [pid]
+      # 4b. auth.log has no <PRI>, so facility/priority/msgid/structured_data are
+      #     empty or 0 (same values the other agents write for these lines).
+      procid = string(del(.procid)) ?? ""   # null when the line has no [pid]
 
-      # 5. Severity heuristic from message content (no <PRI> to derive it from —
-      #    see custom_table.sql header for the exact rule set this implements).
-      #
-      #    severity_code is derived FROM this heuristic (4=WARNING, 6=INFO), NOT
-      #    left at a hardcoded 0 — 0 is EMERG on the real RFC 5424 severity scale,
-      #    so a hardcoded 0 here would silently misclassify every SSH Auth event
-      #    as an emergency in the dashboard's severity_code-based KPIs (Error
-      #    Rate %, Critical/Emergency Count, Events/min by Severity). This was
-      #    caught during live test-data validation, before any SSH Auth data had
-      #    actually been ingested — see prompt_plan.md D2 for the full note.
+      # 5. Severity heuristic from message content (no <PRI> to derive it from).
+      #    severity_code is derived FROM this heuristic (4=WARNING, 6=INFO), never
+      #    left at 0 — 0 is EMERG on the syslog scale and would inflate every
+      #    severity_code-based KPI (see prompt_plan.md D2).
       msg_lower = downcase(string(.message) ?? "")
-      .SeverityText = if match(msg_lower, r'failed password|authentication failure|possible break-in attempt|invalid user') {
-        "WARN"
-      } else { "INFO" }
-      .SeverityNumber = if .SeverityText == "WARN" { 13 } else { 9 }
-      .severity_code = if .SeverityText == "WARN" { 4 } else { 6 }
+      warn = match(msg_lower, r'failed password|authentication failure|possible break-in attempt|invalid user')
+      .SeverityText   = if warn { "WARN" } else { "INFO" }
+      .SeverityNumber = if warn { 13 } else { 9 }
+      severity_code   = if warn { "4" } else { "6" }
 
       # 6. Service identity.
       .ServiceName = get_env_var("SYSLOG_SERVICE_NAME") ?? "ssh-auth"
 
-      # 7. Overflow attributes map — unused here.
-      .LogAttributes = {}
+      # 7. Every parsed field goes into LogAttributes (string values) under the
+      #    syslog-native keys in schema/custom_table.sql. ClickHouse derives the
+      #    typed columns, including ssh_user / ssh_auth_result / client_ip, from
+      #    these keys. Never send the typed columns themselves.
+      .LogAttributes = {
+        "hostname":        string(del(.hostname)) ?? "",
+        "appname":         string(del(.appname)) ?? "",
+        "procid":          procid,
+        "msgid":           "",
+        "facility":        "",
+        "facility_code":   "0",
+        "priority":        "0",
+        "severity_code":   severity_code,
+        "structured_data": "",
+        "message":         string(del(.message)) ?? ""
+      }
 
       # 8. Cleanup. Do NOT del(.message): step 2 overwrote it with the parsed
       #    payload, which the SSH dashboard tiles (Failed Logins, Top Attacking

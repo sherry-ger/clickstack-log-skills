@@ -1,10 +1,10 @@
 {
-  "_note": "FINALIZED against the real clickstack_save_dashboard schema (Task D2, 2026-07-08). Created live as dashboard id 6a4ed2ac73fd79008bd2c0a6 ('Syslog Overview'), all 16 tiles verified with clickstack_query_tile \u2014 first empty, then with real data after test inserts. Two tiles ('Top Attempted Usernames', 'Auth by User') needed a live regex fix: the original (?:Invalid user|for) alternation matched the bare word 'for' before reaching 'invalid user' on combined lines like 'Failed password for invalid user X from IP', returning empty extractions. Fixed to (?:for invalid user|[Ii]nvalid user|for), verified against all 4 real SSH log message shapes. Also discovered live: HyperDX alert evaluation uses FIXED clock-aligned 5-minute windows (e.g. 22:50:00-22:55:00), not a rolling last-5-minutes-from-now \u2014 test data must land entirely inside one such window to reliably cross a threshold, not just be 'recent'.",
+  "_note": "FINALIZED against the real clickstack_save_dashboard schema (Task D2, 2026-07-08). Created live as dashboard id 6a4ed2ac73fd79008bd2c0a6 ('Syslog Overview'), all 16 tiles verified with clickstack_query_tile — first empty, then with real data after test inserts. Two tiles ('Top Attempted Usernames', 'Auth by User') needed a live regex fix: the original (?:Invalid user|for) alternation matched the bare word 'for' before reaching 'invalid user' on combined lines like 'Failed password for invalid user X from IP', returning empty extractions. Fixed to (?:for invalid user|[Ii]nvalid user|for), verified against all 4 real SSH log message shapes. Also discovered live: HyperDX alert evaluation uses FIXED clock-aligned 5-minute windows (e.g. 22:50:00-22:55:00), not a rolling last-5-minutes-from-now — test data must land entirely inside one such window to reliably cross a threshold, not just be 'recent'.",
   "_hyperdx_limitations": [
     "logs.syslog and its rollups are NOT registered ClickStack sources (see setup/data_source_registration.md), so every tile here is a raw-SQL tile (configType: \"sql\") using connectionId, not a builder tile.",
-    "Real displayType enum for SQL tiles is only line | stacked_bar | table | number | pie \u2014 no 'search'. 'Recent Critical/Error Logs' uses table.",
-    "SSH Auth tiles (attacker IP, target user, auth result) use regexpExtract/multiIf at query time against the raw logs.syslog table, per custom_table.sql \u2014 no dedicated schema columns, so these tiles cannot use the per-minute rollups (attacker_ip/target_user aren't rollup dimensions).",
-    "'Top Attacking IPs' / 'Top Attempted Usernames' / 'Auth by User' tiles are SSH-specific (appname = 'sshd' filter) \u2014 they will show empty for non-SSH syslog deployments. This is expected; the SSH Auth section is a sub-variant, not part of every syslog deployment."
+    "Real displayType enum for SQL tiles is only line | stacked_bar | table | number | pie — no 'search'. 'Recent Critical/Error Logs' uses table.",
+    "K4 (2026-12-15): SSH Auth tiles read the typed MATERIALIZED columns ssh_auth_result / ssh_user / client_ip (schema/custom_table.sql) instead of per-tile regexpExtract on message, so tiles, the brute-force alert and detections share one definition. 'failure' = any 'Failed <method>' line (password, publickey, none), broader than the old 'Failed password' match. client_ip is IPv6; the tile strips the ::ffff: prefix for display. Covers IPv6 attackers (the old regex was IPv4-only).",
+    "'Top Attacking IPs' / 'Top Attempted Usernames' / 'Auth by User' tiles are SSH-specific (appname = 'sshd' filter) — they will show empty for non-SSH syslog deployments. This is expected; the SSH Auth section is a sub-variant, not part of every syslog deployment."
   ],
   "name": "Syslog Overview",
   "tags": [
@@ -70,7 +70,7 @@
       "w": 4,
       "h": 3,
       "name": "Critical/Emergency Count",
-      "_description": "Events at severity_code <= 2 (EMERG/ALERT/CRIT) \u2014 the most severe tier.",
+      "_description": "Events at severity_code <= 2 (EMERG/ALERT/CRIT) — the most severe tier.",
       "config": {
         "configType": "sql",
         "displayType": "number",
@@ -203,7 +203,7 @@
         "configType": "sql",
         "displayType": "line",
         "connectionId": "<connectionId>",
-        "sqlTemplate": "SELECT $__timeInterval(Timestamp) AS ts, count() AS failed_logins FROM logs.syslog WHERE $__timeFilter_ms(Timestamp) AND appname = 'sshd' AND message LIKE '%Failed password%' GROUP BY ts ORDER BY ts LIMIT 1000",
+        "sqlTemplate": "SELECT $__timeInterval(Timestamp) AS ts, count() AS failed_logins FROM logs.syslog WHERE $__timeFilter_ms(Timestamp) AND appname = 'sshd' AND ssh_auth_result = 'failure' GROUP BY ts ORDER BY ts LIMIT 1000",
         "fillNulls": true
       }
     },
@@ -219,7 +219,7 @@
         "configType": "sql",
         "displayType": "stacked_bar",
         "connectionId": "<connectionId>",
-        "sqlTemplate": "SELECT $__timeInterval(Timestamp) AS ts, countIf(message LIKE '%Accepted password%') AS success, countIf(message LIKE '%Failed password%') AS failure FROM logs.syslog WHERE $__timeFilter_ms(Timestamp) AND appname = 'sshd' GROUP BY ts ORDER BY ts LIMIT 1000",
+        "sqlTemplate": "SELECT $__timeInterval(Timestamp) AS ts, countIf(ssh_auth_result = 'success') AS success, countIf(ssh_auth_result = 'failure') AS failure FROM logs.syslog WHERE $__timeFilter_ms(Timestamp) AND appname = 'sshd' GROUP BY ts ORDER BY ts LIMIT 1000",
         "fillNulls": true
       }
     },
@@ -235,7 +235,7 @@
         "configType": "sql",
         "displayType": "table",
         "connectionId": "<connectionId>",
-        "sqlTemplate": "SELECT attacker_ip, count() AS attempts FROM (SELECT regexpExtract(message, 'from (\\\\d+\\\\.\\\\d+\\\\.\\\\d+\\\\.\\\\d+)', 1) AS attacker_ip FROM logs.syslog WHERE $__timeFilter_ms(Timestamp) AND appname = 'sshd' AND message LIKE '%Failed password%') WHERE attacker_ip != '' GROUP BY attacker_ip ORDER BY attempts DESC LIMIT 20"
+        "sqlTemplate": "SELECT replaceRegexpOne(toString(client_ip), '^::ffff:', '') AS attacker_ip, count() AS attempts FROM logs.syslog WHERE $__timeFilter_ms(Timestamp) AND appname = 'sshd' AND ssh_auth_result = 'failure' AND client_ip != toIPv6('::') GROUP BY attacker_ip ORDER BY attempts DESC LIMIT 20"
       }
     },
     {
@@ -246,12 +246,12 @@
       "h": 5,
       "name": "Top Attempted Usernames",
       "_section": "SSH Auth",
-      "_description": "Usernames probed by failed login attempts \u2014 typically nonexistent local accounts (\"New/Unknown Users\" in prompt_plan.md's naming).",
+      "_description": "Usernames probed by failed login attempts — typically nonexistent local accounts (\"New/Unknown Users\" in prompt_plan.md's naming).",
       "config": {
         "configType": "sql",
         "displayType": "table",
         "connectionId": "<connectionId>",
-        "sqlTemplate": "SELECT target_user, count() AS attempts FROM (SELECT regexpExtract(message, '(?:for invalid user|[Ii]nvalid user|for) (\\\\S+) from', 1) AS target_user FROM logs.syslog WHERE $__timeFilter_ms(Timestamp) AND appname = 'sshd' AND message LIKE '%Failed password%') WHERE target_user != '' GROUP BY target_user ORDER BY attempts DESC LIMIT 20"
+        "sqlTemplate": "SELECT ssh_user AS target_user, count() AS attempts FROM logs.syslog WHERE $__timeFilter_ms(Timestamp) AND appname = 'sshd' AND ssh_auth_result = 'failure' AND ssh_user != '' GROUP BY target_user ORDER BY attempts DESC LIMIT 20"
       }
     },
     {
@@ -266,7 +266,7 @@
         "configType": "sql",
         "displayType": "table",
         "connectionId": "<connectionId>",
-        "sqlTemplate": "SELECT target_user, countIf(auth_result = 'failure') AS failures, countIf(auth_result = 'success') AS successes FROM (SELECT multiIf(message LIKE '%Failed password%', regexpExtract(message, '(?:for invalid user|[Ii]nvalid user|for) (\\\\S+) from', 1), message LIKE '%Accepted password%', regexpExtract(message, 'for (\\\\S+) from', 1), '') AS target_user, multiIf(message LIKE '%Failed password%', 'failure', message LIKE '%Accepted password%', 'success', 'other') AS auth_result FROM logs.syslog WHERE $__timeFilter_ms(Timestamp) AND appname = 'sshd') WHERE target_user != '' GROUP BY target_user ORDER BY failures DESC LIMIT 20"
+        "sqlTemplate": "SELECT ssh_user AS target_user, countIf(ssh_auth_result = 'failure') AS failures, countIf(ssh_auth_result = 'success') AS successes FROM logs.syslog WHERE $__timeFilter_ms(Timestamp) AND appname = 'sshd' AND ssh_auth_result IN ('failure', 'success') AND ssh_user != '' GROUP BY target_user ORDER BY failures DESC LIMIT 20"
       }
     }
   ],
