@@ -44,7 +44,7 @@
       "id": "alert_dead_letter",
       "name": "Apache — Parse Failures",
       "_note": "Not implementable via clickstack_save_alert — dead letter is a local file, not a ClickHouse table. Same limitation as clickstack-nginx's equivalent.",
-      "_implementation": "Monitor via: (a) Vector metrics endpoint clickstack_apache_parse_errors_total at :8687/metrics, or (b) a Prometheus alert on that counter.",
+      "_implementation": "Monitor via: (a) Vector metrics endpoint clickstack_apache_parse_errors_total at  127.0.0.1:9599/metrics (parse_error_metrics sink), or (b) a Prometheus alert on that counter.",
       "_prometheus_rule": "alert: ApacheParseFailures\n  expr: increase(clickstack_apache_parse_errors_total[5m]) > 0\n  for: 1m\n  annotations:\n    summary: Apache log parse failures detected — log format may have changed."
     }
   ]

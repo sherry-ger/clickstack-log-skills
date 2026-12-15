@@ -12,18 +12,31 @@
 # Run:
 #   vector --config .claude/skills/clickstack-syslog/ingestion/vector.yaml
 #
-# Required environment variables:
-#   CLICKHOUSE_HOST      e.g. abc123.us-east-1.aws.clickhouse.cloud
-#   CLICKHOUSE_USER      clickstack_ingest (insert-only; created by clickstack-setup)
-#   CLICKHOUSE_PASSWORD  your ClickHouse Cloud password
+# Credentials come from a Vector `file` secrets backend (the `secret:` block
+# below), referenced as SECRET[clickhouse.host|user|password]. Vector 0.57+
+# refuses ${VAR} interpolation unless started with a --dangerously-* flag, and
+# env vars are readable via /proc/<pid>/environ. Build the file from the .env
+# that clickstack-setup wrote, then install it on the Vector host with mode 600,
+# readable only by the user Vector runs as:
+#   python3 common/scripts/write_vector_secrets.py --out clickstack-secrets.json
+#   sudo install -m 600 -o vector clickstack-secrets.json /etc/vector/
+# It holds host (e.g. abc123.us-east-1.aws.clickhouse.cloud), user
+# (clickstack_ingest, insert-only; never `default`) and password.
 #
-# Optional environment variables:
-#   SYSLOG_LISTEN_ADDR   default: 127.0.0.1:6514  (TCP; use SYSLOG_MODE=udp for UDP)
-#   SYSLOG_MODE          default: tcp  (tcp | udp)
+# Listener: edit `mode:` and `address:` below (CUSTOMIZE). Default TCP on
+#   127.0.0.1:6514; set mode to udp for UDP.
+#
+# Optional environment variables (read at runtime by VRL get_env_var(), so the
+# value is data, never spliced into config or VRL source):
 #   SYSLOG_SERVICE_NAME  default: syslog  (ServiceName column in HyperDX)
 #
 # Point your senders at this host:port. rsyslog example (/etc/rsyslog.d/50-clickstack.conf):
 #   *.* @@<this-host>:6514   # @@ = TCP, @ = UDP
+#
+# Malformed input: a frame that isn't valid RFC 3164/5424 is rejected by the
+# syslog source itself ("Failed deserializing frame" ERROR in Vector's log,
+# counted in component_errors_total). It never reaches the transforms, so there
+# is no dead-letter file for this config, and nothing lands in ClickHouse.
 #
 # SECURITY: the listener binds to 127.0.0.1 by default. Syslog over TCP has no
 # authentication, so anyone who can reach this port can inject log lines, e.g.
@@ -32,15 +45,19 @@
 # and prefer TLS (see the README's "Network exposure" section). Port 6514 is
 # the IANA syslog-over-TLS port, but this listener is plaintext unless TLS is set.
 #
-# UNTESTED — authored, not yet run against a live syslog sender or ClickHouse
-# Cloud. Vector's `syslog` source field names below are per Vector's documented
-# RFC 3164/5424 parser output (severity/facility/hostname/appname/procid/msgid/
-# message/structured_data) — verify against your installed Vector version
-# before relying on this in production. The VRL below uses `??` fallbacks
-# throughout specifically because of this uncertainty.
+# LIVE-VALIDATED on Vector 0.64.0 (2026-12-14, prompt_plan.md I4): ran as clickstack_ingest,
+# RFC 3164 (with and without [pid], user and local0 facilities) and RFC 5424
+# (with structured data) lines sent over TCP landed in logs.syslog with correct
+# facility/severity/priority/structured_data and Timestamp.
 # =============================================================================
 
 data_dir: "/var/lib/vector"
+
+# Credentials (see header). Change `path` if you install the file elsewhere.
+secret:
+  clickhouse:
+    type: "file"
+    path: "/etc/vector/clickstack-secrets.json"
 
 api:
   enabled: true
@@ -52,8 +69,8 @@ api:
 sources:
   syslog_in:
     type: syslog
-    mode: "${SYSLOG_MODE:-tcp}"
-    address: "${SYSLOG_LISTEN_ADDR:-127.0.0.1:6514}"
+    mode: "tcp"                  # CUSTOMIZE: tcp | udp
+    address: "127.0.0.1:6514"    # CUSTOMIZE: read the SECURITY note in the header before widening
 
 # -----------------------------------------------------------------------------
 # TRANSFORM: map Vector's parsed syslog fields → schema column names.
@@ -73,9 +90,9 @@ transforms:
       .procid   = to_string(.procid) ?? ""
       .msgid    = to_string(.msgid) ?? ""
       .message  = to_string(.message) ?? ""
-      .Body = join!([.hostname, " ", .appname,
-                     if .procid != "" { "[" + .procid + "]" } else { "" },
-                     ": ", .message])
+      # VRL doesn't allow `if` inside an array literal, so build the [pid] part first.
+      procid_part = if .procid != "" { "[" + .procid + "]" } else { "" }
+      .Body = .hostname + " " + .appname + procid_part + ": " + .message
 
       # 2. Facility: Vector exposes this as a lowercase keyword (e.g. "auth", "daemon").
       .facility = to_string(.facility) ?? ""
@@ -111,15 +128,15 @@ transforms:
         else if .severity_code <= 6 { 9 }
         else { 5 }
 
-      # 5. structured_data: RFC 5424 only. Vector nests this as a map; encode
-      #    as a raw string for the `structured_data` column, empty for RFC 3164.
-      sd = get(., ["structured_data"]) ?? {}
-      .structured_data = if is_object(sd) && length(object!(sd)) > 0 {
-        encode_json(sd)
-      } else { "" }
+      # 5. structured_data: RFC 5424 only. Vector puts each SD element at the
+      #    top level, keyed by its SD-ID: [ex@32473 k="v"] -> ."ex@32473" = {"k": "v"}.
+      #    No other field is an object at this point, so collect the objects and
+      #    store them as JSON. Empty for RFC 3164.
+      sd = filter(.) -> |_k, v| { is_object(v) }
+      .structured_data = if length(sd) > 0 { encode_json(sd) } else { "" }
 
       # 6. Service identity — shown in HyperDX service grouping.
-      .ServiceName = "${SYSLOG_SERVICE_NAME:-syslog}"
+      .ServiceName = get_env_var("SYSLOG_SERVICE_NAME") ?? "syslog"
 
       # 7. Overflow attributes map — unused for wire-protocol syslog (all
       #    fields have dedicated columns).
@@ -135,7 +152,8 @@ transforms:
     type: remap
     inputs: ["parse"]
     source: |
-      .Timestamp = .timestamp ?? now()
+      # timestamp() fails if .timestamp is missing or not a timestamp; fall back to ingest time.
+      .Timestamp = timestamp(.timestamp) ?? now()
       del(.timestamp)
 
 # -----------------------------------------------------------------------------
@@ -145,7 +163,7 @@ sinks:
   clickhouse_cloud:
     type: clickhouse
     inputs: ["timestamp_fallback"]
-    endpoint: "https://${CLICKHOUSE_HOST}:8443"
+    endpoint: "https://SECRET[clickhouse.host]:8443"
     database: "logs"
     table: "syslog"
     skip_unknown_fields: true
@@ -154,8 +172,8 @@ sinks:
 
     auth:
       strategy: "basic"
-      user: "${CLICKHOUSE_USER}"
-      password: "${CLICKHOUSE_PASSWORD}"
+      user: "SECRET[clickhouse.user]"
+      password: "SECRET[clickhouse.password]"
 
     batch:
       max_bytes: 10485760

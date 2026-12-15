@@ -22,13 +22,22 @@
 #   SSH_AUTH_LOG_PATH=.claude/skills/clickstack-syslog/test/../../../../sample_logs/SSH.log \
 #   vector --config .claude/skills/clickstack-syslog/ingestion/vector-ssh-auth.yaml
 #
-# Required environment variables:
-#   CLICKHOUSE_HOST      e.g. abc123.us-east-1.aws.clickhouse.cloud
-#   CLICKHOUSE_USER      clickstack_ingest (insert-only; created by clickstack-setup)
-#   CLICKHOUSE_PASSWORD  your ClickHouse Cloud password
+# Credentials come from a Vector `file` secrets backend (the `secret:` block
+# below), referenced as SECRET[clickhouse.host|user|password]. Vector 0.57+
+# refuses ${VAR} interpolation unless started with a --dangerously-* flag, and
+# env vars are readable via /proc/<pid>/environ. Build the file from the .env
+# that clickstack-setup wrote, then install it on the Vector host with mode 600,
+# readable only by the user Vector runs as:
+#   python3 common/scripts/write_vector_secrets.py --out clickstack-secrets.json
+#   sudo install -m 600 -o vector clickstack-secrets.json /etc/vector/
+# It holds host (e.g. abc123.us-east-1.aws.clickhouse.cloud), user
+# (clickstack_ingest, insert-only; never `default`) and password.
 #
-# Optional environment variables:
-#   SSH_AUTH_LOG_PATH    default: /var/log/auth.log   (use /var/log/secure on RHEL/CentOS)
+# Log path: edit `include:` below (CUSTOMIZE). Default /var/log/auth.log;
+#   use /var/log/secure on RHEL/CentOS.
+#
+# Optional environment variables (read at runtime by VRL get_env_var(), so the
+# value is data, never spliced into config or VRL source):
 #   SYSLOG_SERVICE_NAME  default: ssh-auth
 #
 # Known limitation: BSD syslog timestamps have no year field ("Dec 10 06:55:46").
@@ -36,11 +45,19 @@
 # previous year read at year-boundary (e.g. replaying an old log file in
 # January). Acceptable for live tailing; be aware when re-ingesting archives.
 #
-# UNTESTED — authored, not yet run against a live auth.log or ClickHouse Cloud.
-# Regex verified against sample_logs/SSH.log by inspection only.
+# LIVE-VALIDATED on Vector 0.64.0 (2026-12-14, prompt_plan.md I4): ran as clickstack_ingest,
+# 20 lines of sample_logs/SSH.log landed in logs.syslog with correct Timestamp,
+# hostname/appname/procid and WARN/INFO severity; a non-syslog line went to the
+# dead-letter file.
 # =============================================================================
 
 data_dir: "/var/lib/vector"
+
+# Credentials (see header). Change `path` if you install the file elsewhere.
+secret:
+  clickhouse:
+    type: "file"
+    path: "/etc/vector/clickstack-secrets.json"
 
 api:
   enabled: true
@@ -53,7 +70,7 @@ sources:
   ssh_auth_logs:
     type: file
     include:
-      - "${SSH_AUTH_LOG_PATH:-/var/log/auth.log}"
+      - "/var/log/auth.log"   # CUSTOMIZE: /var/log/secure on RHEL/CentOS
     read_from: "beginning"
     fingerprint:
       strategy: "checksum"
@@ -65,7 +82,10 @@ transforms:
   parse:
     type: remap
     inputs: ["ssh_auth_logs"]
-    drop_on_abort: false
+    # Unparseable lines abort and go to parse.dropped -> dead letter file.
+    # drop_on_abort: false would send them to ClickHouse as near-empty rows.
+    drop_on_abort: true
+    reroute_dropped: true
     source: |
       # 1. Preserve the original line before any modification.
       .Body = string!(.message)
@@ -82,7 +102,9 @@ transforms:
 
       # 3. Timestamp: BSD format has no year — assume current year (see caveat above).
       current_year = format_timestamp!(now(), format: "%Y")
-      .Timestamp = parse_timestamp(current_year + " " + .ts, format: "%Y %b %d %H:%M:%S") ?? now()
+      # Single-digit days are space-padded ("Dec  9"); collapse runs of spaces so %d parses.
+      ts = replace(string(.ts) ?? "", r' +', " ")
+      .Timestamp = parse_timestamp(current_year + " " + ts, format: "%Y %b %d %H:%M:%S") ?? now()
       del(.ts)
 
       # 4. Fields absent from this format entirely — wire-protocol-only columns.
@@ -91,7 +113,7 @@ transforms:
       .priority = 0
       .structured_data = ""
       .msgid = ""
-      .procid = to_string(.procid) ?? ""
+      .procid = string(.procid) ?? ""   # null when the line has no [pid]
 
       # 5. Severity heuristic from message content (no <PRI> to derive it from —
       #    see custom_table.sql header for the exact rule set this implements).
@@ -103,17 +125,15 @@ transforms:
       #    Rate %, Critical/Emergency Count, Events/min by Severity). This was
       #    caught during live test-data validation, before any SSH Auth data had
       #    actually been ingested — see prompt_plan.md D2 for the full note.
-      msg_lower = downcase(.message)
-      .SeverityText = if contains(msg_lower, "failed password")
-          || contains(msg_lower, "authentication failure")
-          || contains(msg_lower, "possible break-in attempt")
-          || contains(msg_lower, "invalid user") { "WARN" }
-        else { "INFO" }
+      msg_lower = downcase(string(.message) ?? "")
+      .SeverityText = if match(msg_lower, r'failed password|authentication failure|possible break-in attempt|invalid user') {
+        "WARN"
+      } else { "INFO" }
       .SeverityNumber = if .SeverityText == "WARN" { 13 } else { 9 }
       .severity_code = if .SeverityText == "WARN" { 4 } else { 6 }
 
       # 6. Service identity.
-      .ServiceName = "${SYSLOG_SERVICE_NAME:-ssh-auth}"
+      .ServiceName = get_env_var("SYSLOG_SERVICE_NAME") ?? "ssh-auth"
 
       # 7. Overflow attributes map — unused here.
       .LogAttributes = {}
@@ -122,6 +142,15 @@ transforms:
       del(.message)
       del(.source_type)
       del(.file)
+      del(.host)   # the file source's own hostname; the log line's host is in .hostname
+
+  # Dead letter cleanup: events that aborted in parse (lines that don't match
+  # the BSD syslog regex). Ingestion time is used; the original couldn't be parsed.
+  dead_letter_format:
+    type: remap
+    inputs: ["parse.dropped"]
+    source: |
+      . = { "timestamp": now(), "body": string(.message) ?? "" }
 
 # -----------------------------------------------------------------------------
 # SINK: ClickHouse Cloud — same table as wire-protocol syslog.
@@ -130,7 +159,7 @@ sinks:
   clickhouse_cloud:
     type: clickhouse
     inputs: ["parse"]
-    endpoint: "https://${CLICKHOUSE_HOST}:8443"
+    endpoint: "https://SECRET[clickhouse.host]:8443"
     database: "logs"
     table: "syslog"
     skip_unknown_fields: true
@@ -139,8 +168,8 @@ sinks:
 
     auth:
       strategy: "basic"
-      user: "${CLICKHOUSE_USER}"
-      password: "${CLICKHOUSE_PASSWORD}"
+      user: "SECRET[clickhouse.user]"
+      password: "SECRET[clickhouse.password]"
 
     batch:
       max_bytes: 10485760
@@ -153,3 +182,13 @@ sinks:
 
     request:
       concurrency: "adaptive"
+
+  # ---------------------------------------------------------------------------
+  # SINK: dead letter file — parse failures.
+  # ---------------------------------------------------------------------------
+  dead_letter_file:
+    type: file
+    inputs: ["dead_letter_format"]
+    path: "/var/log/vector/ssh_auth_dead_letter_%Y-%m-%d.log"
+    encoding:
+      codec: json

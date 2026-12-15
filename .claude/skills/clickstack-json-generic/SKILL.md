@@ -247,8 +247,11 @@ awkward here):**
   match Step 3's mapping, output the result.
 - If the container-log envelope gotcha applies, use the commented variant at
   the bottom of that file instead.
-- Env vars: `CLICKHOUSE_HOST`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`,
-  `JSON_LOG_PATH`, `JSON_SERVICE_NAME`
+- Fill the CUSTOMIZE `include:` path, then have the user build the secrets file
+  (`python3 common/scripts/write_vector_secrets.py`, install at
+  `/etc/vector/clickstack-secrets.json`, mode 600). Vector >= 0.57 does not expand
+  `${VAR}`: never put credentials in the config or tell them to `export` them.
+- Optional env var (read at runtime by VRL): `JSON_SERVICE_NAME`
 
 **Fluent Bit:** `ingestion/fluent-bit.conf` + `parsers.conf` +
 `severity_service.lua` — edit the Lua CUSTOMIZE points. Note the file's own
@@ -296,7 +299,7 @@ SKILL.md for the exact pattern; identical here.
 | `schema/custom_table.sql` | `logs.json_generic` table DDL, JSON type | Yes (except idx_attrs_values, removed — see file) |
 | `schema/rollup_mvs.sql` | 2 MVs: generic events/min + schema-discovery paths-seen | Yes |
 | `schema/monitor_dynamic_paths.sql` | Ongoing: check dynamic-path/file counts, adjust `max_dynamic_paths` | No (queries only; not exercised at real scale yet) |
-| `ingestion/vector.yaml` | Vector pipeline template (recommended) | No |
+| `ingestion/vector.yaml` | Vector pipeline template (recommended) | Yes (I4, Vector 0.64.0, reference sample) |
 | `ingestion/fluent-bit.conf` + `parsers.conf` + `severity_service.lua` | Fluent Bit pipeline template | No |
 | `ingestion/fluentd.conf` | Fluentd pipeline template (legacy) | No |
 | `ingestion/otel-collector.yaml` | Shelved Path A, validate-only, not offered | No |

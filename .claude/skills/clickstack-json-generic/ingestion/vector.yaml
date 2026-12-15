@@ -21,23 +21,39 @@
 #   JSON_LOG_PATH=sample_logs/nginx_json_logs.txt \
 #   vector --config .claude/skills/clickstack-json-generic/ingestion/vector.yaml
 #
-# Required environment variables:
-#   CLICKHOUSE_HOST      e.g. abc123.us-east-1.aws.clickhouse.cloud
-#   CLICKHOUSE_USER      clickstack_ingest (insert-only; created by clickstack-setup)
-#   CLICKHOUSE_PASSWORD  your ClickHouse Cloud password
+# Credentials come from a Vector `file` secrets backend (the `secret:` block
+# below), referenced as SECRET[clickhouse.host|user|password]. Vector 0.57+
+# refuses ${VAR} interpolation unless started with a --dangerously-* flag, and
+# env vars are readable via /proc/<pid>/environ. Build the file from the .env
+# that clickstack-setup wrote, then install it on the Vector host with mode 600,
+# readable only by the user Vector runs as:
+#   python3 common/scripts/write_vector_secrets.py --out clickstack-secrets.json
+#   sudo install -m 600 -o vector clickstack-secrets.json /etc/vector/
+# It holds host (e.g. abc123.us-east-1.aws.clickhouse.cloud), user
+# (clickstack_ingest, insert-only; never `default`) and password.
 #
-# Optional environment variables:
-#   JSON_LOG_PATH        default: /var/log/app/app.log
+# Log path: edit `include:` below (CUSTOMIZE). Default /var/log/app/app.log.
+#
+# Optional environment variables (read at runtime by VRL get_env_var(), so the
+# value is data, never spliced into config or VRL source):
 #   JSON_SERVICE_NAME     default: "" — generic JSON rarely self-identifies a
 #                          service reliably; set this per deployment, same
 #                          pattern as nginx/apache's *_SERVICE_NAME env vars.
 #
-# UNTESTED — authored, not yet run against live ClickHouse Cloud. Field-name
+# LIVE-VALIDATED on Vector 0.64.0 (2026-12-14, prompt_plan.md I4): ran as clickstack_ingest,
+# 14 lines of sample_logs/nginx_json_logs.txt landed with LogAttributes intact,
+# and a non-JSON line went to the dead-letter file. Field-name
 # CUSTOMIZE points below match the reference sample; adapt before deploying
 # against your own data.
 # =============================================================================
 
 data_dir: "/var/lib/vector"
+
+# Credentials (see header). Change `path` if you install the file elsewhere.
+secret:
+  clickhouse:
+    type: "file"
+    path: "/etc/vector/clickstack-secrets.json"
 
 api:
   enabled: true
@@ -50,7 +66,7 @@ sources:
   json_logs:
     type: file
     include:
-      - "${JSON_LOG_PATH:-/var/log/app/app.log}"
+      - "/var/log/app/app.log"   # CUSTOMIZE: your application log path
     read_from: "beginning"
     fingerprint:
       strategy: "checksum"
@@ -99,8 +115,8 @@ transforms:
       # 5. CUSTOMIZE — ServiceName. Reference sample has no service field —
       #    set a static value via env var, same pattern as nginx/apache.
       #    If your data has "service"/"app"/"logger", map it instead:
-      #      .ServiceName = to_string(parsed.service) ?? "${JSON_SERVICE_NAME:-}"
-      .ServiceName = "${JSON_SERVICE_NAME:-}"
+      #      .ServiceName = to_string(parsed.service) ?? get_env_var("JSON_SERVICE_NAME") ?? ""
+      .ServiceName = get_env_var("JSON_SERVICE_NAME") ?? ""
 
       # 6. CUSTOMIZE (optional) — trace correlation. Only set if your logs
       #    include a trace/span ID (common field names: trace_id, traceId,
@@ -133,7 +149,7 @@ transforms:
     inputs: ["parse.dropped"]
     metrics:
       - type: counter
-        field: body
+        field: message   # dropped events are the original input; .message always exists
         name: json_generic_parse_errors_total
         namespace: clickstack
 
@@ -144,7 +160,7 @@ sinks:
   clickhouse_cloud:
     type: clickhouse
     inputs: ["parse"]
-    endpoint: "https://${CLICKHOUSE_HOST}:8443"
+    endpoint: "https://SECRET[clickhouse.host]:8443"
     database: "logs"
     table: "json_generic"
     skip_unknown_fields: true
@@ -153,8 +169,8 @@ sinks:
 
     auth:
       strategy: "basic"
-      user: "${CLICKHOUSE_USER}"
-      password: "${CLICKHOUSE_PASSWORD}"
+      user: "SECRET[clickhouse.user]"
+      password: "SECRET[clickhouse.password]"
 
     batch:
       max_bytes: 10485760
@@ -175,6 +191,15 @@ sinks:
     encoding:
       codec: json
 
+  # ---------------------------------------------------------------------------
+  # SINK: Prometheus endpoint for clickstack_json_generic_parse_errors_total.
+  # log_to_metric output needs a sink of its own: without one Vector warns
+  # "has no consumers" and the counter goes nowhere. Loopback only.
+  # ---------------------------------------------------------------------------
+  parse_error_metrics:
+    type: prometheus_exporter
+    inputs: ["parse_error_counter"]
+    address: "127.0.0.1:9600"
 
 # =============================================================================
 # CONTAINER-LOG DOUBLE-ENCODING VARIANT (commented out)
@@ -205,5 +230,5 @@ sinks:
 #         # ... apply the same CUSTOMIZE steps 3-6 above against `inner`
 #         #     instead of `parsed`, e.g. .Timestamp = parse_timestamp(inner.time, ...)
 #       }
-#       .ServiceName = "${JSON_SERVICE_NAME:-}"
+#       .ServiceName = get_env_var("JSON_SERVICE_NAME") ?? ""
 #       del(.message); del(.source_type); del(.file)

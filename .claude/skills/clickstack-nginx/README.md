@@ -183,17 +183,16 @@ fields to schema columns, derives severity from status code.
 **Dead letter handling:** parse failures are routed to a local file
 (`/var/log/vector/nginx_dead_letter_YYYY-MM-DD.log`) rather than dropped or sent to
 ClickHouse. A `clickstack_nginx_parse_errors_total` Prometheus counter is emitted at
-`localhost:8686/metrics`.
+`127.0.0.1:9598/metrics` (the `parse_error_metrics` sink).
 
 ```bash
-# Required
-export CLICKHOUSE_HOST=abc123.us-east-1.aws.clickhouse.cloud
-export CLICKHOUSE_USER=clickstack_ingest   # insert-only user from clickstack-setup — never `default`
-export CLICKHOUSE_PASSWORD=<password>
+# Vector >= 0.57 (tested on 0.64.0) does not expand ${VAR} in config files, so
+# credentials come from a secrets file built from the .env clickstack-setup wrote.
+python3 common/scripts/write_vector_secrets.py --out clickstack-secrets.json
+sudo install -m 600 -o vector clickstack-secrets.json /etc/vector/   # owner = the user Vector runs as
 
-# Optional
-export NGINX_LOG_PATH=/var/log/nginx/access.log   # default
-export NGINX_SERVICE_NAME=nginx                    # default
+# Edit the `include:` path (CUSTOMIZE). Default /var/log/nginx/access.log.
+export NGINX_SERVICE_NAME=nginx   # optional; read at runtime by VRL get_env_var()
 
 vector --config .claude/skills/clickstack-nginx/ingestion/vector.yaml
 ```

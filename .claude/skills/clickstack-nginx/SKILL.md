@@ -330,8 +330,11 @@ gateway is Path C.
 
 **Vector (default, Path B):**
 - Output the contents of `ingestion/vector.yaml`
-- Tell the user to set env vars: `CLICKHOUSE_HOST`, `CLICKHOUSE_USER`,
-  `CLICKHOUSE_PASSWORD`, `NGINX_LOG_PATH`, `NGINX_SERVICE_NAME`
+- Fill the CUSTOMIZE `include:` path with the user's log path, then tell them to build
+  the secrets file (`python3 common/scripts/write_vector_secrets.py`, install at
+  `/etc/vector/clickstack-secrets.json`, mode 600). Vector >= 0.57 does not expand
+  `${VAR}`: never put credentials in the config or tell them to `export` them.
+- Optional env vars (read at runtime by VRL): `NGINX_SERVICE_NAME`, `NGINX_SERVICE_HOST`
 - If extended log format: remind them to uncomment the `request_time` line in the
   VRL transform and add `$request_time` to their nginx `log_format`
 - If JSON format: direct them to the commented JSON variant at the bottom of the file

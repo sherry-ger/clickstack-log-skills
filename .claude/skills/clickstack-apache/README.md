@@ -102,13 +102,14 @@ Reads Apache combined log format directly. Parses with `parse_apache_log`, maps
 all fields to schema columns, derives severity from status code.
 
 ```bash
-export CLICKHOUSE_HOST=abc123.us-east-1.aws.clickhouse.cloud
-export CLICKHOUSE_USER=clickstack_ingest   # insert-only user from clickstack-setup — never `default`
-export CLICKHOUSE_PASSWORD=<password>
+# Vector >= 0.57 (tested on 0.64.0) does not expand ${VAR} in config files, so
+# credentials come from a secrets file built from the .env clickstack-setup wrote.
+python3 common/scripts/write_vector_secrets.py --out clickstack-secrets.json
+sudo install -m 600 -o vector clickstack-secrets.json /etc/vector/   # owner = the user Vector runs as
 
-# Debian/Ubuntu default; use /var/log/httpd/access_log on RHEL/CentOS/Fedora
-export APACHE_LOG_PATH=/var/log/apache2/access.log
-export APACHE_SERVICE_NAME=apache
+# Edit the `include:` path (CUSTOMIZE). Default /var/log/apache2/access.log;
+# RHEL/CentOS/Fedora use /var/log/httpd/access_log.
+export APACHE_SERVICE_NAME=apache   # optional; read at runtime by VRL get_env_var()
 
 vector --config .claude/skills/clickstack-apache/ingestion/vector.yaml
 ```

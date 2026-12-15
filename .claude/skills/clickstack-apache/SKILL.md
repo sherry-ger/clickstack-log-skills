@@ -211,8 +211,11 @@ Based on the user's answer in Step 2:
 
 **Vector (default):**
 - Output the contents of `ingestion/vector.yaml`
-- Env vars: `CLICKHOUSE_HOST`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`,
-  `APACHE_LOG_PATH`, `APACHE_SERVICE_NAME`, `APACHE_SERVICE_HOST`
+- Fill the CUSTOMIZE `include:` path with the user's log path (Q answers), then
+  tell them to build the secrets file (`python3 common/scripts/write_vector_secrets.py`,
+  install at `/etc/vector/clickstack-secrets.json`, mode 600). Vector >= 0.57 does not
+  expand `${VAR}`, so never put credentials in the config or tell them to `export` them.
+- Optional env vars (read at runtime by VRL): `APACHE_SERVICE_NAME`, `APACHE_SERVICE_HOST`
 - If `%D` format: remind them to uncomment the `request_time_us` line in the VRL
   transform and add `%D` to their Apache `LogFormat` directive
 - Mention: no JSON log format variant exists for apache (unlike nginx) — Apache has
@@ -286,7 +289,7 @@ Tell the user:
 | `schema/custom_table.sql` | `logs.apache_access` table DDL | No |
 | `schema/otel_materialized_cols.sql` | Shelved Path A: materialized cols on `otel_logs`, not offered | No |
 | `schema/rollup_mvs.sql` | 6 MVs: 2 metadata + 4 analytical | No |
-| `ingestion/vector.yaml` | Vector pipeline (recommended) | No |
+| `ingestion/vector.yaml` | Vector pipeline (recommended) | Yes (I4, Vector 0.64.0) |
 | `ingestion/fluent-bit.conf` | Fluent Bit pipeline | No |
 | `ingestion/parsers.conf` | Fluent Bit apache combined parser | No |
 | `ingestion/severity.lua` | Fluent Bit Lua enrichment filter | No |

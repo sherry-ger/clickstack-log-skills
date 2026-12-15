@@ -12,21 +12,29 @@
 #   NGINX_LOG_PATH=.claude/skills/clickstack-nginx/test/sample_access.log \
 #   vector --config .claude/skills/clickstack-nginx/ingestion/vector.yaml
 #
-# Required environment variables:
-#   CLICKHOUSE_HOST      e.g. abc123.us-east-1.aws.clickhouse.cloud
-#   CLICKHOUSE_USER      clickstack_ingest (insert-only; created by clickstack-setup)
-#   CLICKHOUSE_PASSWORD  your ClickHouse Cloud password
+# Credentials come from a Vector `file` secrets backend (the `secret:` block
+# below), referenced as SECRET[clickhouse.host|user|password]. Vector 0.57+
+# refuses ${VAR} interpolation unless started with a --dangerously-* flag, and
+# env vars are readable via /proc/<pid>/environ. Build the file from the .env
+# that clickstack-setup wrote, then install it on the Vector host with mode 600,
+# readable only by the user Vector runs as:
+#   python3 common/scripts/write_vector_secrets.py --out clickstack-secrets.json
+#   sudo install -m 600 -o vector clickstack-secrets.json /etc/vector/
+# It holds host (e.g. abc123.us-east-1.aws.clickhouse.cloud), user
+# (clickstack_ingest, insert-only; never `default`) and password.
 #
-# Optional environment variables:
-#   NGINX_LOG_PATH       default: /var/log/nginx/access.log
+# Log path: edit `include:` below (CUSTOMIZE). Default /var/log/nginx/access.log.
+#
+# Optional environment variables (read at runtime by VRL get_env_var(), so the
+# value is data, never spliced into config or VRL source):
 #   NGINX_SERVICE_NAME   default: nginx  (ServiceName column in HyperDX)
 #   NGINX_SERVICE_HOST   default: ""     (http_host when Host header not in log)
 #
 # Log format handled: nginx combined (default)
-#   $$remote_addr - $$remote_user [$$time_local] "$$request" $$status $$body_bytes_sent
-#   "$$http_referer" "$$http_user_agent"
+#   $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent
+#   "$http_referer" "$http_user_agent"
 #
-# For extended format with $$request_time and $$upstream_response_time, see the
+# For extended format with $request_time and $upstream_response_time, see the
 # comments in the transform below.
 #
 # For nginx JSON log format, see the commented variant at the bottom of this file.
@@ -34,9 +42,15 @@
 
 data_dir: "/var/lib/vector"
 
-# Expose Vector's internal metrics (including nginx_parse_errors_total) on
-# http://127.0.0.1:8686/metrics in Prometheus format. Scrape with Prometheus
-# or use `vector top` to watch live.
+# Credentials (see header). Change `path` if you install the file elsewhere.
+secret:
+  clickhouse:
+    type: "file"
+    path: "/etc/vector/clickstack-secrets.json"
+
+# Vector's GraphQL API, used by `vector top` to watch live. It does NOT serve
+# Prometheus /metrics: the parse-error counter is exported by the
+# parse_error_metrics sink at the bottom (127.0.0.1:9598).
 api:
   enabled: true
   address: "127.0.0.1:8686"
@@ -48,7 +62,7 @@ sources:
   nginx_logs:
     type: file
     include:
-      - "${NGINX_LOG_PATH:-/var/log/nginx/access.log}"
+      - "/var/log/nginx/access.log"   # CUSTOMIZE: your nginx access log path
     read_from: "beginning"
     # Persist read position across Vector restarts so no lines are re-ingested.
     fingerprint:
@@ -85,9 +99,17 @@ transforms:
       . |= parsed
 
       # 3. Map VRL field names → schema column names.
-      #    parse_nginx_log returns: host, user, method, path, protocol,
-      #    status (int), size (int), referer, agent, timestamp.
-      .remote_addr      = del(.client)       # parse_nginx_log puts $$remote_addr in .client; ClickHouse coerces to IPv4
+      #    parse_nginx_log("combined") returns: client, user (absent when "-"),
+      #    request (the whole "GET /path HTTP/1.1" line), status, size, referer,
+      #    agent, timestamp. Unlike parse_apache_log it does NOT split the request
+      #    line, so do it here. A malformed request line (e.g. a TLS handshake
+      #    sent to a plain-HTTP port) leaves method/uri/version empty instead of
+      #    failing the whole event.
+      req = parse_regex(string(del(.request)) ?? "", r'^(?P<method>\S+) (?P<path>\S+)(?: (?P<protocol>\S+))?$') ?? {}
+      .method   = req.method
+      .path     = req.path
+      .protocol = req.protocol
+      .remote_addr      = del(.client)       # parse_nginx_log puts $remote_addr in .client; ClickHouse coerces to IPv4
       del(.host)                           # the file source's own hostname — not the client
       .remote_user      = string(del(.user)) ?? ""
       .request_method   = string(del(.method)) ?? ""
@@ -100,11 +122,11 @@ transforms:
 
       # 4. Fields not present in combined format — default to 0.
       #
-      #    EXTENDED FORMAT: if your nginx log_format includes $$request_time, change to:
+      #    EXTENDED FORMAT: if your nginx log_format includes $request_time, change to:
       #      .request_time = to_float(.request_time) ?? 0.0
-      #    and add `request_time $$request_time` to your nginx log_format directive.
+      #    and add `request_time $request_time` to your nginx log_format directive.
       #
-      #    Similarly for upstream_response_time ($$upstream_response_time):
+      #    Similarly for upstream_response_time ($upstream_response_time):
       #      .upstream_response_time = to_float(.upstream_response_time) ?? 0.0
       .request_time           = 0.0
       .upstream_response_time = 0.0
@@ -112,12 +134,12 @@ transforms:
       # 5. http_host: the virtual host serving the request.
       #    Combined format doesn't include the Host header. Options:
       #      a) Set a static value via NGINX_SERVICE_HOST env var (single-vhost deployments).
-      #      b) Add $$host to your log_format and parse it here.
+      #      b) Add $host to your log_format and parse it here.
       #      c) Leave empty — HyperDX will group all traffic under a blank host.
-      .http_host = "${NGINX_SERVICE_HOST:-}"
+      .http_host = get_env_var("NGINX_SERVICE_HOST") ?? ""
 
       # 6. Service identity — shown in HyperDX service grouping.
-      .ServiceName = "${NGINX_SERVICE_NAME:-nginx}"
+      .ServiceName = get_env_var("NGINX_SERVICE_NAME") ?? "nginx"
 
       # 7. Severity derived from HTTP status code.
       #    Aligns with OTel severity numbers (see common/COMMON.md §4).
@@ -130,7 +152,7 @@ transforms:
         else { 9 }
 
       # 8. Trace context — empty defaults.
-      #    Populate if nginx emits $$opentelemetry_trace_id / $$opentelemetry_span_id
+      #    Populate if nginx emits $opentelemetry_trace_id / $opentelemetry_span_id
       #    via the nginx OpenTelemetry module.
       .TraceId    = ""
       .SpanId     = ""
@@ -153,7 +175,7 @@ transforms:
 #   GeoLite2 (free):  https://dev.maxmind.com/geoip/geolite2-free-geolocation-data
 #   GeoIP2 (enterprise): use your existing .mmdb — same format, no config change.
 #
-# Set env var: GEOIP_DB_PATH=/path/to/GeoLite2-City.mmdb
+# Set `database:` below to /path/to/GeoLite2-City.mmdb
 #              (or /path/to/GeoIP2-City.mmdb for commercial)
 #
 # When enabled:
@@ -170,7 +192,7 @@ transforms:
 # geoip_enrich:
 #   type: geoip
 #   inputs: ["parse"]
-#   database: "$${GEOIP_DB_PATH}"   # path to GeoLite2-City.mmdb; $$ escapes interpolation while commented — use a single $ when enabled
+#   database: "/path/to/GeoLite2-City.mmdb"   # CUSTOMIZE
 #   source: "remote_addr"          # field containing the IPv4 address string
 #   target: "geoip"                # output fields land under .geoip.*
 #
@@ -203,7 +225,7 @@ transforms:
 # TRANSFORM: parse error counter
 # Converts each dropped event into a named Prometheus counter metric.
 # Metric: clickstack_nginx_parse_errors_total
-# Scraped from http://127.0.0.1:8686/metrics — alert on non-zero rate.
+# Exported at http://127.0.0.1:9598/metrics by the parse_error_metrics sink — alert on non-zero rate.
 # Uses log_to_metric; the `field` value is counted per occurrence.
 # -----------------------------------------------------------------------------
   parse_error_counter:
@@ -211,7 +233,7 @@ transforms:
     inputs: ["parse.dropped"]
     metrics:
       - type: counter
-        field: body
+        field: message   # dropped events are the original input; .message always exists
         name: nginx_parse_errors_total
         namespace: clickstack
 
@@ -222,7 +244,7 @@ sinks:
   clickhouse_cloud:
     type: clickhouse
     inputs: ["parse"]   # change to ["geoip_flatten"] when GeoIP enrichment is enabled
-    endpoint: "https://${CLICKHOUSE_HOST}:8443"
+    endpoint: "https://SECRET[clickhouse.host]:8443"
     database: "logs"
     table: "nginx_access"
     skip_unknown_fields: true     # silently drops any field not in the schema
@@ -231,8 +253,8 @@ sinks:
 
     auth:
       strategy: "basic"
-      user: "${CLICKHOUSE_USER}"
-      password: "${CLICKHOUSE_PASSWORD}"
+      user: "SECRET[clickhouse.user]"
+      password: "SECRET[clickhouse.password]"
 
     # Flush when 10 MB or 5 seconds elapsed, whichever comes first.
     batch:
@@ -270,6 +292,15 @@ sinks:
     encoding:
       codec: json
 
+  # ---------------------------------------------------------------------------
+  # SINK: Prometheus endpoint for clickstack_nginx_parse_errors_total.
+  # log_to_metric output needs a sink of its own: without one Vector warns
+  # "has no consumers" and the counter goes nowhere. Loopback only.
+  # ---------------------------------------------------------------------------
+  parse_error_metrics:
+    type: prometheus_exporter
+    inputs: ["parse_error_counter"]
+    address: "127.0.0.1:9598"
 
 # =============================================================================
 # JSON FORMAT VARIANT (commented out)
@@ -291,19 +322,19 @@ sinks:
 # Set this log_format in nginx.conf:
 #
 #   log_format json_access escape=json '{'
-#     '"time":"$$time_iso8601",'
-#     '"remote_addr":"$$remote_addr",'
-#     '"remote_user":"$$remote_user",'
-#     '"method":"$$request_method",'        # <-- separate field, no splitting needed
-#     '"uri":"$$uri",'
-#     '"version":"$$server_protocol",'
-#     '"status":$$status,'
-#     '"bytes":$$body_bytes_sent,'
-#     '"referer":"$$http_referer",'
-#     '"user_agent":"$$http_user_agent",'
-#     '"request_time":$$request_time,'
-#     '"upstream_time":"$$upstream_response_time",'
-#     '"host":"$$host"'
+#     '"time":"$time_iso8601",'
+#     '"remote_addr":"$remote_addr",'
+#     '"remote_user":"$remote_user",'
+#     '"method":"$request_method",'        # <-- separate field, no splitting needed
+#     '"uri":"$uri",'
+#     '"version":"$server_protocol",'
+#     '"status":$status,'
+#     '"bytes":$body_bytes_sent,'
+#     '"referer":"$http_referer",'
+#     '"user_agent":"$http_user_agent",'
+#     '"request_time":$request_time,'
+#     '"upstream_time":"$upstream_response_time",'
+#     '"host":"$host"'
 #   '}';
 #
 # transforms:
@@ -326,7 +357,7 @@ sinks:
 #       .upstream_response_time = to_float(parsed.upstream_time) ?? 0.0
 #       .http_host              = parsed.host ?? ""
 #       .Timestamp              = parse_timestamp!(parsed.time, "%Y-%m-%dT%H:%M:%S%z")
-#       .ServiceName    = "${NGINX_SERVICE_NAME:-nginx}"
+#       .ServiceName    = get_env_var("NGINX_SERVICE_NAME") ?? "nginx"
 #       .SeverityText   = if .status >= 500 { "ERROR" } else if .status >= 400 { "WARN" } else { "INFO" }
 #       .SeverityNumber = if .status >= 500 { 17 } else if .status >= 400 { 13 } else { 9 }
 #       .TraceId = ""; .SpanId = ""; .TraceFlags = 0; .LogAttributes = {}
@@ -358,9 +389,9 @@ sinks:
 #       .http_user_agent = parsed.agent ?? ""
 #       .request_time    = 0.0   # not in this format; add if your format includes it
 #       .upstream_response_time = 0.0
-#       .http_host       = "${NGINX_SERVICE_HOST:-}"
+#       .http_host       = get_env_var("NGINX_SERVICE_HOST") ?? ""
 #       .Timestamp       = parse_timestamp!(parsed.time, "%d/%b/%Y:%H:%M:%S %z")
-#       .ServiceName    = "${NGINX_SERVICE_NAME:-nginx}"
+#       .ServiceName    = get_env_var("NGINX_SERVICE_NAME") ?? "nginx"
 #       .SeverityText   = if .status >= 500 { "ERROR" } else if .status >= 400 { "WARN" } else { "INFO" }
 #       .SeverityNumber = if .status >= 500 { 17 } else if .status >= 400 { 13 } else { 9 }
 #       .TraceId = ""; .SpanId = ""; .TraceFlags = 0; .LogAttributes = {}

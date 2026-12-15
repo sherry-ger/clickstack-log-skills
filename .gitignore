@@ -5,3 +5,6 @@ apache.toml
 .env
 .env.*
 !.env.example
+
+# Vector secrets file (common/scripts/write_vector_secrets.py): holds the ingest password
+clickstack-secrets.json

@@ -1,13 +1,10 @@
 # =============================================================================
 # vector.yaml — Apache access log ingestion for ClickStack (Path B)
 # =============================================================================
-# UNTESTED — authored statically per user request, not yet run against a live
-# Vector install. Verify `parse_apache_log`'s exact returned field names against
-# your installed Vector version's VRL function reference before production use
-# (https://vector.dev/docs/reference/vrl/functions/#parse_apache_log) — same
-# caution applies to fluent-bit.conf/fluentd.conf/otel-collector.yaml in this
-# directory. nginx's equivalent files were live-verified in Task C1-C3; apache's
-# have not been (deliberately, per user instruction — schema/dashboard first).
+# LIVE-VALIDATED on Vector 0.64.0 (2026-12-14, prompt_plan.md I4): ran as clickstack_ingest,
+# test/sample_access.log (2xx/3xx lines) landed fully parsed in logs.apache_access
+# and the rollups, and a malformed line went to the dead-letter file. The other
+# configs in this directory (fluent-bit, fluentd) are not yet live-validated.
 #
 # Install Vector:
 #   curl --proto '=https' --tlsv1.2 -sSf https://sh.vector.dev | bash
@@ -19,15 +16,22 @@
 #   APACHE_LOG_PATH=.claude/skills/clickstack-apache/test/sample_access.log \
 #   vector --config .claude/skills/clickstack-apache/ingestion/vector.yaml
 #
-# Required environment variables:
-#   CLICKHOUSE_HOST      e.g. abc123.us-east-1.aws.clickhouse.cloud
-#   CLICKHOUSE_USER      clickstack_ingest (insert-only; created by clickstack-setup)
-#   CLICKHOUSE_PASSWORD  your ClickHouse Cloud password
+# Credentials come from a Vector `file` secrets backend (the `secret:` block
+# below), referenced as SECRET[clickhouse.host|user|password]. Vector 0.57+
+# refuses ${VAR} interpolation unless started with a --dangerously-* flag, and
+# env vars are readable via /proc/<pid>/environ. Build the file from the .env
+# that clickstack-setup wrote, then install it on the Vector host with mode 600,
+# readable only by the user Vector runs as:
+#   python3 common/scripts/write_vector_secrets.py --out clickstack-secrets.json
+#   sudo install -m 600 -o vector clickstack-secrets.json /etc/vector/
+# It holds host (e.g. abc123.us-east-1.aws.clickhouse.cloud), user
+# (clickstack_ingest, insert-only; never `default`) and password.
 #
-# Optional environment variables:
-#   APACHE_LOG_PATH      default: /var/log/apache2/access.log (Debian/Ubuntu)
-#                        RHEL/CentOS/Fedora default is /var/log/httpd/access_log —
-#                        set this env var explicitly on those distros.
+# Log path: edit `include:` below (CUSTOMIZE). Default is Debian/Ubuntu's
+#   /var/log/apache2/access.log; RHEL/CentOS/Fedora use /var/log/httpd/access_log.
+#
+# Optional environment variables (read at runtime by VRL get_env_var(), so the
+# value is data, never spliced into config or VRL source):
 #   APACHE_SERVICE_NAME  default: apache  (ServiceName column in HyperDX)
 #   APACHE_SERVICE_HOST  default: ""      (http_host when using default combined
 #                        format, which has no vhost field — see custom_table.sql)
@@ -45,9 +49,15 @@
 
 data_dir: "/var/lib/vector"
 
-# Expose Vector's internal metrics (including apache_parse_errors_total) on
-# http://127.0.0.1:8687/metrics (different port from nginx's 8686 so both can
-# run on the same host). Scrape with Prometheus or use `vector top`.
+# Credentials (see header). Change `path` if you install the file elsewhere.
+secret:
+  clickhouse:
+    type: "file"
+    path: "/etc/vector/clickstack-secrets.json"
+
+# Vector's GraphQL API, used by `vector top` (port differs from nginx's 8686 so
+# both can run on one host). It does NOT serve Prometheus /metrics: the
+# parse-error counter is exported by the parse_error_metrics sink (127.0.0.1:9599).
 api:
   enabled: true
   address: "127.0.0.1:8687"
@@ -59,7 +69,7 @@ sources:
   apache_logs:
     type: file
     include:
-      - "${APACHE_LOG_PATH:-/var/log/apache2/access.log}"
+      - "/var/log/apache2/access.log"   # CUSTOMIZE: /var/log/httpd/access_log on RHEL/CentOS/Fedora
     read_from: "beginning"
     fingerprint:
       strategy: "checksum"
@@ -96,13 +106,13 @@ transforms:
       #    "identity" (the RFC 1413 ident field, %l) is almost always "-" in
       #    practice and has no dedicated schema column — dropped, same as nginx.
       .remote_addr      = del(.host)          # dotted-decimal string; ClickHouse coerces to IPv4
-      .remote_user      = del(.user) ?? ""
-      .request_method   = del(.method) ?? ""
-      .request_uri      = del(.path) ?? ""
-      .http_version     = del(.protocol) ?? ""
-      .body_bytes_sent  = del(.size) ?? 0
-      .http_referer     = del(.referrer) ?? ""
-      .http_user_agent  = del(.agent) ?? ""
+      .remote_user      = string(del(.user)) ?? ""
+      .request_method   = string(del(.method)) ?? ""
+      .request_uri      = string(del(.path)) ?? ""
+      .http_version     = string(del(.protocol)) ?? ""
+      .body_bytes_sent  = int(del(.size)) ?? 0     # "-" for empty responses -> 0
+      .http_referer     = string(del(.referrer)) ?? ""
+      .http_user_agent  = string(del(.agent)) ?? ""
       .Timestamp        = del(.timestamp)     # Vector timestamp type; serialized as ISO 8601
       del(.identity)
 
@@ -117,12 +127,14 @@ transforms:
       #    Host header field. Options: static value via APACHE_SERVICE_HOST env
       #    var (single-vhost deployments), switch to vhost_combined LogFormat
       #    (%v prefix) and parse it, or leave empty.
-      .http_host = "${APACHE_SERVICE_HOST:-}"
+      .http_host = get_env_var("APACHE_SERVICE_HOST") ?? ""
 
       # 6. Service identity — shown in HyperDX service grouping.
-      .ServiceName = "${APACHE_SERVICE_NAME:-apache}"
+      .ServiceName = get_env_var("APACHE_SERVICE_NAME") ?? "apache"
 
       # 7. Severity derived from HTTP status code (see common/COMMON.md §4).
+      #    VRL types .status as any after `. |= parsed`; coerce so the comparisons compile.
+      .status = int(.status) ?? 0
       .SeverityText   = if .status >= 500 { "ERROR" }
         else if .status >= 400 { "WARN" }
         else { "INFO" }
@@ -163,14 +175,14 @@ transforms:
 # -----------------------------------------------------------------------------
 # TRANSFORM: parse error counter.
 # Metric: clickstack_apache_parse_errors_total
-# Scraped from http://127.0.0.1:8687/metrics.
+# Exported at http://127.0.0.1:9599/metrics by the parse_error_metrics sink.
 # -----------------------------------------------------------------------------
   parse_error_counter:
     type: log_to_metric
     inputs: ["parse.dropped"]
     metrics:
       - type: counter
-        field: body
+        field: message   # dropped events are the original input; .message always exists
         name: apache_parse_errors_total
         namespace: clickstack
 
@@ -181,7 +193,7 @@ sinks:
   clickhouse_cloud:
     type: clickhouse
     inputs: ["parse"]
-    endpoint: "https://${CLICKHOUSE_HOST}:8443"
+    endpoint: "https://SECRET[clickhouse.host]:8443"
     database: "logs"
     table: "apache_access"
     skip_unknown_fields: true
@@ -190,8 +202,8 @@ sinks:
 
     auth:
       strategy: "basic"
-      user: "${CLICKHOUSE_USER}"
-      password: "${CLICKHOUSE_PASSWORD}"
+      user: "SECRET[clickhouse.user]"
+      password: "SECRET[clickhouse.password]"
 
     batch:
       max_bytes: 10485760   # 10 MB
@@ -214,3 +226,13 @@ sinks:
     path: "/var/log/vector/apache_dead_letter_%Y-%m-%d.log"
     encoding:
       codec: json
+
+  # ---------------------------------------------------------------------------
+  # SINK: Prometheus endpoint for clickstack_apache_parse_errors_total.
+  # log_to_metric output needs a sink of its own: without one Vector warns
+  # "has no consumers" and the counter goes nowhere. Loopback only.
+  # ---------------------------------------------------------------------------
+  parse_error_metrics:
+    type: prometheus_exporter
+    inputs: ["parse_error_counter"]
+    address: "127.0.0.1:9599"

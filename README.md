@@ -20,6 +20,11 @@ ClickHouse Cloud and verified with test data — not just authored. See
 `prompt_plan.md` for the full task-by-task history, including every bug found
 during validation and how it was fixed.
 
+Ingestion configs are validated separately. **Live-ingested as the insert-only user:** all 5
+Vector configs (Vector 0.64.0) and both Path C OTel gateways (otelcol-contrib 0.167.0).
+**Not yet live-ingested:** the Fluent Bit and Fluentd configs (prompt_plan.md I4b). The Path A
+`otel-collector.yaml` files are shelved and only pass `validate`.
+
 **Known gap:** registering a ClickHouse table as a HyperDX "data source" (
 required for the Search tab to show anything) has no working MCP tool or REST
 API today — it's a manual, one-time step per table via the HyperDX UI. This
@@ -177,7 +182,8 @@ itself via the connected MCP servers.
 # (in Claude Code): "ingest json logs"
 
 # 3. Deploy the generated ingestion config on your log-producing host
-#    Path B:
+#    Path B (Vector >= 0.57; credentials via a secrets file, see the skill README):
+python3 common/scripts/write_vector_secrets.py --out clickstack-secrets.json
 vector --config .claude/skills/clickstack-nginx/ingestion/vector.yaml
 #    Path C (nginx and syslog today):
 otelcol-contrib --config .claude/skills/clickstack-nginx/ingestion/otel-gateway.yaml

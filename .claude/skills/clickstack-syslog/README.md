@@ -6,9 +6,9 @@ Invoke with: `set up syslog`, `ingest syslog logs`, `ssh auth logs`, `syslog cli
 or any similar phrase.
 
 **Status:** Path B's schema, dashboard, and alerts were applied to live ClickHouse
-Cloud and validated in Task D2 (both alerts confirmed firing). Path B's **ingestion
-configs remain unvalidated** — authored but never run against a live sender; their own
-headers say `UNTESTED`. Path C was built and validated end-to-end in Phase H: table,
+Cloud and validated in Task D2 (both alerts confirmed firing). Path B's two **Vector**
+configs were live-validated on Vector 0.64.0 in I4 (2026-12-14). The Fluent Bit and Fluentd
+configs are not yet live-validated. Path C was built and validated end-to-end in Phase H: table,
 gateway config (both pipelines), 4 rollup MVs, 16-tile dashboard, and 2 alerts, all
 live-verified.
 
@@ -167,8 +167,8 @@ box only same-host senders can reach it.
   attack in noise.
 - **Port 6514 is the IANA syslog-over-TLS port, but these listeners are plaintext** unless
   you configure TLS. Don't assume encryption because of the port number.
-- **Remote senders:** bind to a **private** interface IP (`SYSLOG_LISTEN_ADDR=10.0.0.5:6514`
-  for Vector and the OTel gateway, `SYSLOG_BIND_ADDR` for Fluentd, the `Listen` line for
+- **Remote senders:** bind to a **private** interface IP (the `address:` line in Vector's
+  config, `SYSLOG_LISTEN_ADDR=10.0.0.5:6514` for the OTel gateway, `SYSLOG_BIND_ADDR` for Fluentd, the `Listen` line for
   Fluent Bit). Never use `0.0.0.0` on an internet-facing host. Restrict the port to known
   sender IPs with a firewall or security group.
 - **TLS (Path C):** uncomment the `tls:` block under the `syslog` receiver in
@@ -183,13 +183,14 @@ box only same-host senders can reach it.
 
 **Wire-protocol:**
 ```bash
-export CLICKHOUSE_HOST=abc123.us-east-1.aws.clickhouse.cloud
-export CLICKHOUSE_USER=clickstack_ingest   # insert-only user from clickstack-setup — never `default`
-export CLICKHOUSE_PASSWORD=<password>
+# Vector >= 0.57 (tested on 0.64.0) does not expand ${VAR} in config files, so
+# credentials come from a secrets file built from the .env clickstack-setup wrote.
+python3 common/scripts/write_vector_secrets.py --out clickstack-secrets.json
+sudo install -m 600 -o vector clickstack-secrets.json /etc/vector/   # owner = the user Vector runs as
 
-export SYSLOG_LISTEN_ADDR=127.0.0.1:6514   # remote senders: a PRIVATE interface IP — see "Network exposure"
-export SYSLOG_MODE=tcp
-export SYSLOG_SERVICE_NAME=syslog
+# Edit `mode:` and `address:` (CUSTOMIZE). Default tcp on 127.0.0.1:6514; for
+# remote senders use a PRIVATE interface IP, see "Network exposure".
+export SYSLOG_SERVICE_NAME=syslog   # optional; read at runtime by VRL get_env_var()
 
 vector --config .claude/skills/clickstack-syslog/ingestion/vector.yaml
 ```
@@ -200,12 +201,14 @@ Point senders at this host:port — rsyslog example (`/etc/rsyslog.d/50-clicksta
 
 **SSH Auth (separate config, different source type):**
 ```bash
-export CLICKHOUSE_HOST=abc123.us-east-1.aws.clickhouse.cloud
-export CLICKHOUSE_USER=clickstack_ingest   # insert-only user from clickstack-setup — never `default`
-export CLICKHOUSE_PASSWORD=<password>
+# Vector >= 0.57 (tested on 0.64.0) does not expand ${VAR} in config files, so
+# credentials come from a secrets file built from the .env clickstack-setup wrote.
+python3 common/scripts/write_vector_secrets.py --out clickstack-secrets.json
+sudo install -m 600 -o vector clickstack-secrets.json /etc/vector/   # owner = the user Vector runs as
 
-export SSH_AUTH_LOG_PATH=/var/log/auth.log   # /var/log/secure on RHEL/CentOS
-export SYSLOG_SERVICE_NAME=ssh-auth
+# Edit the `include:` path (CUSTOMIZE). Default /var/log/auth.log; /var/log/secure
+# on RHEL/CentOS. Unparseable lines go to /var/log/vector/ssh_auth_dead_letter_*.log.
+export SYSLOG_SERVICE_NAME=ssh-auth   # optional; read at runtime by VRL get_env_var()
 
 vector --config .claude/skills/clickstack-syslog/ingestion/vector-ssh-auth.yaml
 ```

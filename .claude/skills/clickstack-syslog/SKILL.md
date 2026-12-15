@@ -369,16 +369,21 @@ four are Path B; the OTel Collector gateway is Path C and covers both variants i
 
 **Wire-protocol + Vector (default, Path B):**
 - Output `ingestion/vector.yaml`
-- Env vars: `CLICKHOUSE_HOST`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`,
-  `SYSLOG_LISTEN_ADDR`, `SYSLOG_MODE`, `SYSLOG_SERVICE_NAME`
+- Set `mode:`/`address:` (CUSTOMIZE) from the Q4 answer: 127.0.0.1 for local senders,
+  a private interface IP for remote ones. Have the user build the secrets file
+  (`python3 common/scripts/write_vector_secrets.py`, install at
+  `/etc/vector/clickstack-secrets.json`, mode 600). Vector >= 0.57 does not expand
+  `${VAR}`: never put credentials in the config or tell them to `export` them.
+- Optional env var (read at runtime by VRL): `SYSLOG_SERVICE_NAME`
 - Point their rsyslog/syslog-ng senders at this host:port
   (`*.* @@<host>:6514` for TCP in rsyslog)
 
 **SSH Auth + Vector:**
 - Output `ingestion/vector-ssh-auth.yaml` (a SEPARATE file from vector.yaml —
   different source type entirely, not a flag/variant of the same config)
-- Env vars: `CLICKHOUSE_HOST`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`,
-  `SSH_AUTH_LOG_PATH`, `SYSLOG_SERVICE_NAME`
+- Fill the CUSTOMIZE `include:` path (/var/log/auth.log or /var/log/secure) and use
+  the same secrets file as above.
+- Optional env var (read at runtime by VRL): `SYSLOG_SERVICE_NAME`
 - Mention the BSD-timestamp year-assumption caveat in that file's header comment.
 
 **Wire-protocol + Fluent Bit:**
@@ -507,8 +512,8 @@ the Step 2 Q1 answer — see the file tables below for which is which.
 | `schema/rollup_mvs.sql` | 6 MVs: 2 metadata + 4 analytical (per-minute bucketing throughout) | Yes (D2) |
 | `mcp/dashboard.json` | 16-tile "Syslog Overview" incl. SSH Auth section | Yes (D2) |
 | `mcp/alerts.json` | 2 threshold alerts: error rate + SSH brute-force | Yes (D2, both confirmed firing) |
-| `ingestion/vector.yaml` | Vector pipeline, wire-protocol syslog (recommended) | **No** — header says UNTESTED |
-| `ingestion/vector-ssh-auth.yaml` | Vector pipeline, SSH Auth file tail (separate config) | **No** — header says UNTESTED |
+| `ingestion/vector.yaml` | Vector pipeline, wire-protocol syslog (recommended) | Yes (I4, Vector 0.64.0) |
+| `ingestion/vector-ssh-auth.yaml` | Vector pipeline, SSH Auth file tail (separate config) | Yes (I4, Vector 0.64.0) |
 | `ingestion/fluent-bit.conf` | Fluent Bit pipeline, wire-protocol only | **No** |
 | `ingestion/parsers.conf` | Fluent Bit RFC 3164/5424 parser definitions | **No** |
 | `ingestion/severity.lua` | Fluent Bit Lua enrichment filter | **No** |
