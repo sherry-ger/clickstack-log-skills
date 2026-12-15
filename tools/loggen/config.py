@@ -82,6 +82,7 @@ class Config:
     endpoints: list[Endpoint]
     jobs: dict[str, JobType]
     bot_cidr: ipaddress.IPv4Network
+    malformed: dict = field(default_factory=dict)  # stream -> planted garbage lines
     scenarios: list = field(default_factory=list)  # J5
 
     @property
@@ -126,6 +127,7 @@ def load(path: str, seed: int | None = None, end: str | None = None,
         endpoints=endpoints,
         jobs=jobs,
         bot_cidr=ipaddress.ip_network(raw.get("bot_cidr", "198.51.100.128/26")),
+        malformed={k: int(v) for k, v in (raw.get("malformed") or {}).items()},
         scenarios=raw.get("scenarios", []),
     )
 

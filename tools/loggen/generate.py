@@ -52,6 +52,15 @@ BOT_PATHS = [("/", 200), ("/robots.txt", 200), ("/sitemap.xml", 200), ("/login",
              ("/wp-login.php", 404), ("/.env", 404), ("/.git/config", 404), ("/admin", 404)]
 STATIC = ["/static/app.js", "/static/app.css", "/static/vendor.js", "/static/logo.svg", "/favicon.ico"]
 SERVER_ERRORS, CLIENT_ERRORS = [500, 502, 503, 504], [400, 403, 404, 409, 422]
+# ServiceName per stream. The JSON streams carry it in their `service` field; the edge
+# ServiceName is set at load time (NGINX_SERVICE_NAME). load.py and cleanup.py use this
+# map to find a run's rows.
+SERVICES = {"edge": "edge", "api": "api-gateway", "jobs": "job-worker", "auth": "sso"}
+# Planted unparseable lines (ground_truth "malformed"); each agent must dead-letter them.
+MALFORMED = {"edge": 'GARBAGE not-a-combined-log-line "unterminated',
+             "api": '{"timestamp":"truncated json line',
+             "jobs": 'job-worker: plain text, not json',
+             "auth": '{"service":"sso","outcome":'}
 Z99 = 2.326  # z-score of the 99th percentile; turns (median, p99) into lognormal sigma
 
 
@@ -150,13 +159,13 @@ class Generator:
         if self.rng.random() < self.cfg.login_failure_rate:
             reason = self.rng.choice(["bad_password", "bad_password", "mfa_timeout"])
             self.emit("auth", at - self.rng.randrange(10_000, 40_000), dumps({
-                "timestamp": None, "level": "warn", "service": "sso", "event_type": "login",
+                "timestamp": None, "level": "warn", "service": SERVICES["auth"], "event_type": "login",
                 "outcome": "failure", "reason": reason, "tenant_id": u.tenant_id,
                 "user_id": u.user_id, "username": u.username, "client_ip": u.ip,
                 "user_agent": u.ua, "mfa": "", "session_id": "",
                 "message": f"login failure {u.username} {reason}"}))
         self.emit("auth", at, dumps({
-            "timestamp": None, "level": "info", "service": "sso", "event_type": "login",
+            "timestamp": None, "level": "info", "service": SERVICES["auth"], "event_type": "login",
             "outcome": "success", "reason": "", "tenant_id": u.tenant_id, "user_id": u.user_id,
             "username": u.username, "client_ip": u.ip, "user_agent": u.ua,
             "mfa": self.rng.choice(["push", "totp"]), "session_id": sid,
@@ -180,7 +189,7 @@ class Generator:
         trace_id, span_id, req_id = self.hex(32), self.hex(16), f"req_{self.hex(12)}"
         level = "error" if status >= 500 else ("warn" if status >= 400 else "info")
         self.emit("api", ms, dumps({
-            "timestamp": None, "level": level, "service": "api-gateway", "version": cfg.version,
+            "timestamp": None, "level": level, "service": SERVICES["api"], "version": cfg.version,
             "env": cfg.env, "trace_id": trace_id, "span_id": span_id, "request_id": req_id,
             "tenant_id": u.tenant_id, "user_id": u.user_id, "session_id": sid,
             "client_ip": u.ip, "method": ep.method, "endpoint": ep.path, "path": path,
@@ -202,7 +211,7 @@ class Generator:
         wait = round(self.rng.lognormvariate(math.log(jt.wait_median_ms), 0.6), 1)
         run = round(self.rng.lognormvariate(math.log(jt.run_median_ms), 0.5), 1)
         failed = self.rng.random() < jt.fail_rate
-        base = {"timestamp": None, "level": "info", "service": "job-worker",
+        base = {"timestamp": None, "level": "info", "service": SERVICES["jobs"],
                 "version": self.cfg.version, "env": self.cfg.env, "trace_id": trace_id,
                 "span_id": span_id, "job_id": job_id, "job_type": name, "queue": jt.queue,
                 "request_id": req_id, "tenant_id": u.tenant_id, "user_id": u.user_id}
@@ -239,23 +248,30 @@ class Generator:
     def write(self, out_dir: str) -> dict:
         os.makedirs(out_dir, exist_ok=True)
         files = {"edge": "edge.log", "auth": "auth.ndjson", "api": "api.ndjson", "jobs": "jobs.ndjson"}
-        counts = {}
+        counts, malformed = {}, {}
         for stream, fname in files.items():
             rows = sorted(self.out[stream], key=lambda r: r[0])  # stable: ties keep emit order
+            counts[stream] = len(rows)
+            # Planted garbage at seeded positions; it takes the timestamp of the row it
+            # precedes only for placement, it carries no timestamp of its own.
+            n_bad = int(self.cfg.malformed.get(stream, 0)) if rows else 0
+            for pos in sorted((self.rng.randrange(len(rows) + 1) for _ in range(n_bad)), reverse=True):
+                rows.insert(pos, (None, MALFORMED[stream]))
+            malformed[stream] = n_bad
             with open(os.path.join(out_dir, fname), "w", newline="\n") as f:
                 for ms, line in rows:
                     # JSON lines carry "timestamp":null as a placeholder so key order matches
                     # the json-generic samples; fill it in here from the sort key.
-                    if line.startswith("{"):
+                    if ms is not None and line.startswith("{"):
                         line = line.replace('"timestamp":null', f'"timestamp":"{iso_ms(ms)}"', 1)
                     f.write(line + "\n")
-            counts[stream] = len(rows)
         start_iso, end_iso = iso_ms(self.start_ms)[:-5] + "Z", iso_ms(self.end_ms)[:-5] + "Z"
         run_id = hashlib.sha256(f"{self.cfg.seed}|{start_iso}|{end_iso}".encode()).hexdigest()[:12]
         truth = {
             "run_id": run_id, "seed": self.cfg.seed,
             "window": {"start": start_iso, "end": end_iso},
-            "files": files, "counts": counts,
+            "files": files, "counts": counts, "malformed": malformed,
+            "services": {k: SERVICES[k] for k in files},
             "scenarios": [], "expected_detections": [],  # filled by J5
         }
         with open(os.path.join(out_dir, "ground_truth.json"), "w", newline="\n") as f:

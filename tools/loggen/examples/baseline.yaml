@@ -19,6 +19,9 @@ errors:
   client: 0.01                 # default 4xx rate per endpoint
   login_failure: 0.03          # chance a day's first login is preceded by a failure
 
+# Planted unparseable lines per stream: proves each agent dead-letters them (J3).
+malformed: {edge: 2, api: 2, jobs: 1, auth: 1}
+
 tenants:
   - {id: tnt_brightpath, name: Brightpath,     domain: brightpath.example, users: 40, cidr: 198.51.100.0/25}
   - {id: tnt_harborlane, name: Harbor Lane,    domain: harborlane.example, users: 25, cidr: 203.0.113.0/25}
