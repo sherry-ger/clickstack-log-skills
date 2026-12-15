@@ -285,6 +285,7 @@ SETTINGS ttl_only_drop_parts = 1;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS logs.nginx_access_ip_hourly_mv
 TO logs.nginx_access_ip_hourly
+DEFINER = clickstack_mv_definer SQL SECURITY DEFINER
 AS
 SELECT
     client_ip,

@@ -1,9 +1,9 @@
 # =============================================================================
 # vector.yaml — Apache access log ingestion for ClickStack (Path B)
 # =============================================================================
-# NOT YET RE-VALIDATED after the K3 port to the canonical schema (LogAttributes
-# semconv keys, 2026-12-15). The previous typed-column version was live-validated
-# 2026-12-14 (I4/I4b). The nginx port of the same pattern passed a 4-agent parity test.
+# LIVE-VALIDATED 2026-12-15 (K3) as clickstack_ingest: Vector 0.64, Fluent Bit 5.2.1 and
+# Fluentd 1.20 produced identical logs.apache_access rows (every column, incl. a "-"
+# byte count and an IPv6 client); 1 malformed line dead-lettered per agent.
 #
 # Install Vector:
 #   curl --proto '=https' --tlsv1.2 -sSf https://sh.vector.dev | bash

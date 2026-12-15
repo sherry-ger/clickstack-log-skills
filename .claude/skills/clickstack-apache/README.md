@@ -21,8 +21,8 @@ and ClickHouse derives typed columns from them.
        HyperDX source "apache_access" · "Apache Overview" dashboard · 2 alerts
 ```
 
-**Status (2026-12-15, K3):** schema applied live and the source updated. The agent configs
-were ported but are **not yet re-validated live**; their pre-port versions passed I4/I4b.
+**Status (2026-12-15, K3): live-validated.** All three agents produced identical rows from
+the same input. All 20 tiles run, Search works, and the IP-hunting rollup is populated.
 
 ---
 

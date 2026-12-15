@@ -21,10 +21,9 @@ into `LogAttributes` under OTel semantic-convention keys, and ClickHouse derives
 columns (`status`, `request_uri`, `request_time_us`, …) from those keys as MATERIALIZED
 columns. `schema/custom_table.sql` lists the key set.
 
-**Status (2026-12-15, K3):** schema applied live and the source updated. The three agent
-configs were ported to `LogAttributes` but are **not yet re-validated live**. Their pre-port
-typed-column versions passed I4/I4b, and the nginx port of the same pattern passed a 4-agent
-parity test. The dashboard (`6a4ec7216d6d0c3f88309b7e`) and alerts exist and read the typed
+**Status (2026-12-15, K3): live-validated.** Vector, Fluent Bit and Fluentd produced
+identical rows, column for column. All 20 dashboard tiles run (Top Countries is empty without
+GeoIP), Search works, and the IP-hunting rollup and queries return the right rows. The dashboard (`6a4ec7216d6d0c3f88309b7e`) and alerts exist and read the typed
 columns, whose names did not change.
 
 Read `common/COMMON.md` at the start for schema conventions, severity mappings,
@@ -225,11 +224,11 @@ Tell the user:
 | `common/schema/otel_logs_base.sql` | Canonical ClickStack `otel_logs` DDL (`__TABLE__` → `apache_access`) | Yes (K3 apply) |
 | `schema/custom_table.sql` | Typed MATERIALIZED columns + indexes; documents the `LogAttributes` keys | Yes (K3 apply) |
 | `schema/rollup_mvs.sql` | 7 MVs: 2 metadata + 4 analytical + `_ip_hourly` (IP hunting) | Yes (K3 apply) |
-| `ingestion/vector.yaml` | Vector pipeline (recommended) | Pending K3 re-validation |
-| `ingestion/fluent-bit.conf` | Fluent Bit pipeline | Pending K3 re-validation |
-| `ingestion/parsers.conf` | Fluent Bit apache combined parser | Pending K3 re-validation |
-| `ingestion/severity.lua` | Fluent Bit Lua filter: builds `LogAttributes`, severity | Pending K3 re-validation |
-| `ingestion/fluentd.conf` | Fluentd pipeline (legacy) | Pending K3 re-validation |
+| `ingestion/vector.yaml` | Vector pipeline (recommended) | Yes (K3, 2026-12-15) |
+| `ingestion/fluent-bit.conf` | Fluent Bit pipeline | Yes (K3, 2026-12-15) |
+| `ingestion/parsers.conf` | Fluent Bit apache combined parser | Yes (K3, 2026-12-15) |
+| `ingestion/severity.lua` | Fluent Bit Lua filter: builds `LogAttributes`, severity | Yes (K3, 2026-12-15) |
+| `ingestion/fluentd.conf` | Fluentd pipeline (legacy) | Yes (K3, 2026-12-15) |
 | `mcp/dashboard.json` | 20-tile Apache Overview dashboard | Yes (created) |
 | `mcp/alerts.json` | 2 threshold alerts | Yes (created) |
 | `test/sample_access.log` | 20 realistic test log lines | n/a |
