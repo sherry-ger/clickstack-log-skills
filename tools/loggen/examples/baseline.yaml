@@ -20,7 +20,12 @@ errors:
   login_failure: 0.03          # chance a day's first login is preceded by a failure
 
 # Planted unparseable lines per stream: proves each agent dead-letters them (J3).
-malformed: {edge: 2, api: 2, jobs: 1, auth: 1}
+malformed: {edge: 2, api: 2, jobs: 1, auth: 1, spans: 1}
+
+# Spans (traces.otlp.jsonl → logs.otel_traces). Every 5xx, failed job and request slower
+# than its endpoint's p95 is traced; other requests are sampled at this rate and carry
+# SampleRate = 1/rate so HyperDX counts scale back up.
+traces: {sample_rate: 0.05}
 
 tenants:
   - {id: tnt_brightpath, name: Brightpath,     domain: brightpath.example, users: 40, cidr: 198.51.100.0/25}

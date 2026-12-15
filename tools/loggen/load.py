@@ -1,20 +1,21 @@
-"""Load one loggen run through the skills' own Vector configs (task J3).
+"""Load one loggen run through the repo's own agent configs (tasks J3, J4).
 
-For each target, a temporary copy of the skill's Vector config is made with only the
-host-specific bits rewritten (data_dir, secrets path, input files, dead-letter dir);
-the parsing and sink are exactly what the skill ships. The copies run concurrently
-(their API/metrics ports already differ) until ClickHouse holds every valid line of the
-run, then get SIGTERM so they flush and exit.
+For each target, a temporary copy of the agent config is made with only the host-specific
+bits rewritten (data/queue dir, secrets path, input files, dead-letter dir); the parsing
+and sink are exactly what the repo ships. The copies run concurrently (their API/metrics
+ports already differ) until ClickHouse holds every valid line of the run, then get
+SIGTERM so they flush and exit.
 
     edge.log            → clickstack-nginx/ingestion/vector.yaml       → logs.nginx_access (ServiceName edge)
     api + jobs .ndjson  → clickstack-json-generic/examples/app_logs    → logs.app_logs
     auth.ndjson         → clickstack-json-generic/examples/auth_events → logs.auth_events
+    traces.otlp.jsonl   → common/ingestion/otel-traces-gateway.yaml    → logs.otel_traces (otelcol-contrib)
 
 Usage:
     python -m tools.loggen.load --run out/loggen [--env-file .env] [--check-env .env.loggen]
 
 Vector authenticates as the insert-only ingest user (.env, via a temporary secrets
-file deleted at the end). Row counts use the clickstack_loggen user (.env.loggen).
+file deleted at the end); otelcol gets the same credentials through its environment. Row counts use the clickstack_loggen user (.env.loggen).
 Writes <run>/load_manifest.json and keeps each agent's log and dead letters in <run>/load/.
 """
 from __future__ import annotations
@@ -43,6 +44,7 @@ DEDUP_WINDOW_S = 3600
 DEDUP_HINT = ("ClickHouse insert deduplication drops blocks identical to ones stored in the last hour, "
               "even after cleanup. Regenerate with a different --end or --seed, or wait an hour.")
 SKILLS = REPO / ".claude" / "skills"
+OTELCOL_LOCAL = REPO / "tools/otelcol/otelcol-contrib"  # gitignored binary, used if not on PATH
 
 
 @dataclass
@@ -52,6 +54,7 @@ class Target:
     table: str
     streams: list[str]
     env: dict = field(default_factory=dict)
+    agent: str = "vector"  # or "otelcol"
 
 
 TARGETS = [
@@ -59,14 +62,23 @@ TARGETS = [
            {"NGINX_SERVICE_NAME": "edge", "NGINX_SERVICE_HOST": "app.example"}),
     Target("app_logs", SKILLS / "clickstack-json-generic/examples/app_logs.vector.yaml", "app_logs", ["api", "jobs"]),
     Target("auth_events", SKILLS / "clickstack-json-generic/examples/auth_events.vector.yaml", "auth_events", ["auth"]),
+    Target("traces", REPO / "common/ingestion/otel-traces-gateway.yaml", "otel_traces", ["spans"], agent="otelcol"),
 ]
+
+
+def run_services(truth: dict, streams: list[str]) -> str:
+    """Quoted, comma-separated ServiceNames of the streams (a stream may map to several)."""
+    names = []
+    for s in streams:
+        v = truth["services"][s]
+        names += v if isinstance(v, list) else [v]
+    return ", ".join(quote(n) for n in names)
 
 
 def run_filter(truth: dict, streams: list[str]) -> str:
     """WHERE clause selecting one run's rows: its ServiceNames inside its window."""
-    services = ", ".join(quote(truth["services"][s]) for s in streams)
     start, end = window_sql(truth)
-    return f"ServiceName IN ({services}) AND Timestamp >= {start} AND Timestamp <= {end}"
+    return f"ServiceName IN ({run_services(truth, streams)}) AND Timestamp >= {start} AND Timestamp <= {end}"
 
 
 def window_sql(truth: dict) -> tuple[str, str]:
@@ -97,6 +109,19 @@ def rewrite(text: str, work: Path, secrets: Path, inputs: list[Path]) -> str:
     return text.replace("/var/log/vector/", f"{work}/")
 
 
+def rewrite_otelcol(text: str, work: Path) -> str:
+    """Queue and dead-letter paths only; credentials and TRACES_FILE come from the env."""
+    text = sub_once(r'/var/lib/otelcol/traces-queue$', f"{work}/queue", text, "file_storage directory")
+    return sub_once(r'/var/log/otelcol/(?=traces_dead_letter\.json$)', f"{work}/", text, "dead-letter path")
+
+
+def otelcol_bin() -> str:
+    found = shutil.which("otelcol-contrib") or (str(OTELCOL_LOCAL) if OTELCOL_LOCAL.exists() else None)
+    if not found:
+        sys.exit("otelcol-contrib not found in PATH or tools/otelcol/")
+    return found
+
+
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--run", required=True, help="loggen output dir (has ground_truth.json)")
@@ -109,6 +134,7 @@ def main(argv=None) -> None:
     ch = CH(a.check_env)
     if not shutil.which("vector"):
         sys.exit("vector not found in PATH")
+    otelcol = otelcol_bin()
 
     expected = {t.table: sum(truth["counts"][s] for s in t.streams) for t in TARGETS}
     already = {t.table: ch.scalar(f"SELECT count() FROM logs.{t.table} WHERE {run_filter(truth, t.streams)}")
@@ -128,12 +154,20 @@ def main(argv=None) -> None:
         for t in TARGETS:
             work = work_root / t.name
             (work / "data").mkdir(parents=True)
-            cfg = rewrite(t.config.read_text(), work, secrets,
-                          [run / truth["files"][s] for s in t.streams])
-            (work / "vector.yaml").write_text(cfg)
-            log = open(work / "vector.log", "w")
-            procs[t.name] = subprocess.Popen(["vector", "-c", str(work / "vector.yaml")], stdout=log,
-                                             stderr=subprocess.STDOUT, env=dict(os.environ, **t.env))
+            log = open(work / "agent.log", "w")
+            if t.agent == "otelcol":
+                (work / "config.yaml").write_text(rewrite_otelcol(t.config.read_text(), work))
+                ch_env = {k: v for k, v in read_env(a.env_file).items()
+                          if k in ("CLICKHOUSE_HOST", "CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD")}
+                env = dict(os.environ, **ch_env, TRACES_FILE=str(run / truth["files"]["spans"]))
+                cmd = [otelcol, "--config", str(work / "config.yaml")]
+            else:
+                cfg = rewrite(t.config.read_text(), work, secrets,
+                              [run / truth["files"][s] for s in t.streams])
+                (work / "config.yaml").write_text(cfg)
+                env = dict(os.environ, **t.env)
+                cmd = ["vector", "-c", str(work / "config.yaml")]
+            procs[t.name] = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env)
 
         # Drain: poll until every table holds its expected rows, or nothing moved for --stall s.
         counts, last_change, prev = {}, time.monotonic(), None
@@ -141,7 +175,7 @@ def main(argv=None) -> None:
             time.sleep(3)
             for name, p in procs.items():
                 if p.poll() is not None:
-                    raise RuntimeError(f"vector ({name}) exited early with {p.returncode}; see {work_root}/{name}/vector.log")
+                    raise RuntimeError(f"{name} agent exited early with {p.returncode}; see {work_root}/{name}/agent.log")
             counts = {t.table: ch.scalar(f"SELECT count() FROM logs.{t.table} WHERE {run_filter(truth, t.streams)}")
                       for t in TARGETS}
             if counts == expected:
@@ -171,17 +205,18 @@ def main(argv=None) -> None:
     leaked = False
     for t in TARGETS:
         work = work_root / t.name
-        log = (work / "vector.log").read_text(errors="replace")
+        log = (work / "agent.log").read_text(errors="replace")
         dead = sum(len(f.read_text().splitlines()) for f in work.glob("*dead_letter*"))
         dest = keep / t.name
         dest.mkdir(parents=True)
-        for f in [work / "vector.log", *work.glob("*dead_letter*")]:
+        for f in [work / "agent.log", *work.glob("*dead_letter*")]:
             shutil.copy(f, dest / f.name)
             leaked |= bool(password) and password in f.read_text(errors="replace")
         report["tables"][t.table] = {
-            "services": [truth["services"][s] for s in t.streams],
+            "agent": t.agent, "services": run_services(truth, t.streams),
             "expected": expected[t.table], "loaded": counts.get(t.table, 0),
-            "vector_errors": len(re.findall(r" ERROR ", log)),
+            # Vector logs " ERROR "; otelcol's console encoder logs "\terror\t".
+            "agent_errors": len(re.findall(r" ERROR |\terror\t", log)),
             "dead_letter": dead,
             "malformed_planted": sum(truth.get("malformed", {}).get(s, 0) for s in t.streams),
         }
@@ -190,9 +225,9 @@ def main(argv=None) -> None:
     report["password_in_logs"] = leaked
     (run / "load_manifest.json").write_text(json.dumps(report, indent=2) + "\n")
     for table, r in report["tables"].items():
-        ok = r["loaded"] == r["expected"] and r["vector_errors"] == 0 and r["dead_letter"] == r["malformed_planted"]
+        ok = r["loaded"] == r["expected"] and r["agent_errors"] == 0 and r["dead_letter"] == r["malformed_planted"]
         print(f"{'OK  ' if ok else 'FAIL'} {table}: loaded {r['loaded']}/{r['expected']}, "
-              f"vector errors {r['vector_errors']}, dead letter {r['dead_letter']}/{r['malformed_planted']} planted")
+              f"{r['agent']} errors {r['agent_errors']}, dead letter {r['dead_letter']}/{r['malformed_planted']} planted")
     print(f"secrets file deleted: {report['secrets_file_deleted']}; password in logs: {leaked}")
 
 

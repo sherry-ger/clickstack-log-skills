@@ -1,0 +1,90 @@
+# =============================================================================
+# otel-traces-gateway.yaml — OTLP JSON span files → logs.otel_traces (J4)
+#
+# Reads files of OTLP JSON (one ExportTraceServiceRequest per line, e.g. loggen's
+# traces.otlp.jsonl or any `otlpjsonfile`-format export) and writes them with the
+# clickhouse exporter into logs.otel_traces (common/schema/otel_traces.sql). Same pattern
+# as the skills' otel-gateway.yaml: credentials only from the environment, disk-backed
+# queue, dead letter for unattributable spans, metrics on loopback only.
+#
+# Environment:
+#   CLICKHOUSE_HOST / CLICKHOUSE_USER / CLICKHOUSE_PASSWORD   insert-only user (.env)
+#   TRACES_FILE   path or glob of OTLP JSON files
+#
+# Run:
+#   set -a; . ./.env; set +a
+#   TRACES_FILE=/path/traces.otlp.jsonl tools/otelcol/otelcol-contrib --config common/ingestion/otel-traces-gateway.yaml
+#
+# Notes:
+# - Lines that are not valid OTLP JSON are logged ("failed to unmarshal") and skipped by
+#   the receiver; they never reach a pipeline, so they can't be dead-lettered.
+# - Spans whose resource has no service.name go to the dead-letter file instead of
+#   becoming ServiceName='' rows HyperDX can't group.
+# =============================================================================
+
+extensions:
+  file_storage:
+    directory: /var/lib/otelcol/traces-queue
+    create_directory: true
+    timeout:   10s
+
+receivers:
+  otlpjsonfile:
+    include:
+      - ${env:TRACES_FILE}
+    start_at: beginning
+    include_file_name: false        # else every span gets a log.file.name attribute
+
+connectors:
+  routing:
+    default_pipelines: [traces/main]
+    error_mode: ignore
+    table:
+      - condition: resource.attributes["service.name"] == nil
+        pipelines: [traces/dead_letter]
+
+exporters:
+  clickhouse:
+    endpoint: https://${env:CLICKHOUSE_HOST}:8443
+    username: ${env:CLICKHOUSE_USER}
+    password: ${env:CLICKHOUSE_PASSWORD}
+    database: logs
+    create_schema: false            # the table is owned by common/schema/otel_traces.sql
+    traces_table_name: otel_traces
+    timeout: 10s
+    sending_queue:
+      enabled:  true
+      storage:  file_storage         # disk-backed — survives restarts
+      batch:
+        flush_timeout: 5s
+        min_size: 1000
+    retry_on_failure:
+      enabled:          true
+      initial_interval: 5s
+      max_interval:     30s
+      max_elapsed_time: 300s
+  file/dead_letter:
+    path: /var/log/otelcol/traces_dead_letter.json
+
+service:
+  extensions: [file_storage]
+  pipelines:
+    traces:
+      receivers: [otlpjsonfile]
+      exporters: [routing]
+    traces/main:
+      receivers: [routing]
+      exporters: [clickhouse]
+    traces/dead_letter:
+      receivers: [routing]
+      exporters: [file/dead_letter]
+  telemetry:
+    logs:
+      level: warn
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1      # loopback only
+                port: 8889           # 8888 is the log gateways' default; avoid clashing

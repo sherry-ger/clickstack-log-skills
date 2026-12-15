@@ -1,6 +1,7 @@
 """Remove one loggen run's rows from the base tables and every rollup fed by them (J3).
 
-Base tables: lightweight DELETE of the run's rows (its ServiceNames inside its window).
+Base tables (every load target, logs.otel_traces included): lightweight DELETE of the
+run's rows (its ServiceNames inside its window).
 
 Rollups: some have no ServiceName column (kv/key rollups, nginx_top_urls_per_hour), so a
 run's share can't be deleted by filtering. Instead, for every materialized view reading a
@@ -23,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .ch import CH, quote
-from .load import REPO, TARGETS, run_filter, window_sql
+from .load import REPO, TARGETS, run_filter, run_services, window_sql
 
 BASE_TTL_DAYS = 30  # common/schema/otel_logs_base.sql
 
@@ -85,7 +86,7 @@ def main(argv=None) -> None:
         ch.query(f"DELETE FROM logs.{t.table} WHERE {where}", lightweight_deletes_sync=2)
         left = ch.scalar(f"SELECT count() FROM logs.{t.table} WHERE {where}")
         print(f"  {t.table}: deleted {before - left}, run rows left {left}")
-        services = ", ".join(quote(truth["services"][s]) for s in t.streams)
+        services = run_services(truth, t.streams)
         for view, target, select in views_on(ch, t.table):
             n = rebuild(ch, t.table, view, target, select, d0, d1)
             has_svc = bool(ch.rows(f"SELECT 1 FROM system.columns WHERE database = 'logs' "

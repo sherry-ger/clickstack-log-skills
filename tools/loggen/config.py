@@ -83,6 +83,7 @@ class Config:
     jobs: dict[str, JobType]
     bot_cidr: ipaddress.IPv4Network
     malformed: dict = field(default_factory=dict)  # stream -> planted garbage lines
+    trace_sample_rate: float = 0.05  # share of normal (fast, OK) requests that get a trace
     scenarios: list = field(default_factory=list)  # J5
 
     @property
@@ -129,6 +130,7 @@ def load(path: str, seed: int | None = None, end: str | None = None,
         bot_cidr=ipaddress.ip_network(raw.get("bot_cidr", "198.51.100.128/26")),
         malformed={k: int(v) for k, v in (raw.get("malformed") or {}).items()},
         scenarios=raw.get("scenarios", []),
+        trace_sample_rate=float((raw.get("traces") or {}).get("sample_rate", 0.05)),
     )
 
 

@@ -199,7 +199,8 @@ dashboard, and ingestion details.
 ├── common/
 │   ├── COMMON.md             # Cross-skill conventions: schema, severity mapping,
 │   │                         #   codecs, indexes, JSON type policy, MV rules
-│   ├── schema/               # otel_logs_base.sql — the canonical table
+│   ├── schema/               # otel_logs_base.sql — the canonical table; otel_traces.sql — spans
+│   ├── ingestion/            # otel-traces-gateway.yaml — OTLP JSON files → logs.otel_traces
 │   ├── scripts/              # ingest user, Vector secrets, MV DEFINER lint
 │   ├── enrichment/           # GeoIP / user-agent enrichment SQL, shared across skills
 │   └── templates/            # Jinja2 templates for common MV/ingestion patterns

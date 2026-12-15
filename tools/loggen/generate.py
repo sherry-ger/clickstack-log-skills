@@ -5,7 +5,12 @@ Streams (one file each):
   auth.ndjson   SSO logins      → logs.auth_events
   api.ndjson    API gateway     → logs.app_logs      (service api-gateway)
   jobs.ndjson   job worker      → logs.app_logs      (service job-worker, same trace_id)
+  traces.otlp.jsonl  OTLP JSON spans → logs.otel_traces (api root → db, enqueue → worker)
 plus ground_truth.json (run id, window, line counts per stream).
+
+Traces share trace_id/span_id with the api and job log lines, so HyperDX can pivot
+between them. Every 5xx, failed job and slow (≥ endpoint p95) request is kept; the rest
+are sampled at traces.sample_rate and carry SampleRate = 1/rate.
 
 Usage:
   python -m tools.loggen --config tools/loggen/examples/baseline.yaml \
@@ -62,6 +67,16 @@ MALFORMED = {"edge": 'GARBAGE not-a-combined-log-line "unterminated',
              "jobs": 'job-worker: plain text, not json',
              "auth": '{"service":"sso","outcome":'}
 Z99 = 2.326  # z-score of the 99th percentile; turns (median, p99) into lognormal sigma
+Z95 = 1.645  # z-score of the 95th percentile; the "slow request" threshold for trace keeping
+# OTLP enums (opentelemetry-proto trace.proto)
+KIND = {"server": 2, "client": 3, "producer": 4, "consumer": 5}
+STATUS_ERROR = 2
+DB_OP = {"GET": "SELECT", "POST": "INSERT", "PATCH": "UPDATE", "PUT": "UPDATE", "DELETE": "DELETE"}
+# Planted span without service.name: the traces gateway must dead-letter it.
+MALFORMED["spans"] = ('{"resourceSpans":[{"resource":{"attributes":[]},"scopeSpans":[{"scope":{"name":"loggen"},'
+                      '"spans":[{"traceId":"00000000000000000000000000000bad","spanId":"0000000000000bad",'
+                      '"name":"no service.name","kind":1,"startTimeUnixNano":"0","endTimeUnixNano":"0"}]}]}]}')
+SERVICES["spans"] = [SERVICES["api"], SERVICES["jobs"]]  # otel_traces rows of a run
 
 
 @dataclass
@@ -90,13 +105,22 @@ def dumps(obj: dict) -> str:
     return json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
 
 
+def attrs(d: dict) -> list:
+    """OTLP JSON attribute list. Ints are int64, which OTLP JSON encodes as strings."""
+    return [{"key": k, "value": {"intValue": str(v)} if isinstance(v, int) else {"stringValue": str(v)}}
+            for k, v in d.items()]
+
+
 class Generator:
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self.rng = random.Random(cfg.seed)
+        # Traces get their own RNG so enabling them never shifts the log streams.
+        self.trng = random.Random(cfg.seed * 1_000_003 + 7)
+        self.requests: list[dict] = []  # trace candidates, in generation order
         self.start_ms = int(cfg.start.timestamp()) * 1000
         self.end_ms = int(cfg.end.timestamp()) * 1000
-        self.out: dict[str, list[tuple[int, str]]] = {"edge": [], "auth": [], "api": [], "jobs": []}
+        self.out: dict[str, list[tuple[int, str]]] = {"edge": [], "auth": [], "api": [], "jobs": [], "spans": []}
         self.users = self._make_users()
         self.ep_cum = self._cum([e.weight for e in cfg.endpoints])
         self.sessions: dict[tuple[str, int], str] = {}  # (user_id, day) → session_id
@@ -202,10 +226,11 @@ class Generator:
             st = rng.choice([200, 200, 200, 304])
             self.emit("edge", sm, f'{u.ip} - - [{nginx_time(sm)}] "GET {rng.choice(STATIC)} HTTP/1.1" '
                                   f'{st} {0 if st == 304 else rng.randrange(1000, 90000)} "https://app.example/" "{u.ua}"')
-        if ep.job and status < 400:
-            self.job(ep.job, u, trace_id, req_id, ms + int(dur))
+        job = self.job(ep.job, u, trace_id, req_id, ms + int(dur)) if ep.job and status < 400 else None
+        self.requests.append({"ms": ms, "dur": dur, "ep": ep, "path": path, "status": status, "u": u,
+                              "trace_id": trace_id, "span_id": span_id, "req_id": req_id, "job": job})
 
-    def job(self, name: str, u: User, trace_id: str, req_id: str, queued_ms: int) -> None:
+    def job(self, name: str, u: User, trace_id: str, req_id: str, queued_ms: int) -> dict:
         jt = self.cfg.jobs[name]
         job_id, span_id = f"job_{self.hex(12)}", self.hex(16)
         wait = round(self.rng.lognormvariate(math.log(jt.wait_median_ms), 0.6), 1)
@@ -223,12 +248,96 @@ class Generator:
             if state == "failed":
                 line["level"] = "error"
             self.emit("jobs", ms, dumps(line))
+        return {"name": name, "queue": jt.queue, "job_id": job_id, "span_id": span_id,
+                "queued_ms": queued_ms, "started_ms": started_ms, "done_ms": done_ms, "failed": failed}
 
     def bot(self, ms: int) -> None:
         path, status = self.rng.choice(BOT_PATHS)
         ip = self.ip_in(self.cfg.bot_cidr)
         self.emit("edge", ms, f'{ip} - - [{nginx_time(ms)}] "GET {path} HTTP/1.1" {status} '
                               f'{self.rng.randrange(150, 3000)} "-" "{self.rng.choice(BOT_AGENTS)}"')
+
+    # ---------- traces ----------
+    def p95_ms(self, ep: Endpoint) -> float:
+        sigma = math.log(ep.p99_ms / ep.median_ms) / Z99
+        return ep.median_ms * math.exp(Z95 * sigma)
+
+    def traces(self) -> None:
+        """One OTLP JSON line per kept request: root SERVER span (= the api log line's
+        span_id), a db CLIENT child, and for queued jobs a PRODUCER enqueue span plus the
+        worker's CONSUMER span (= the job log lines' span_id)."""
+        cfg, rng = self.cfg, self.trng
+        self.kept = {"error": 0, "slow": 0, "sampled": 0}
+        self.n_spans = 0
+        for r in self.requests:
+            ep, job = r["ep"], r["job"]
+            if r["status"] >= 500 or (job and job["failed"]):
+                reason, rate = "error", 1
+            elif r["dur"] >= self.p95_ms(ep):
+                reason, rate = "slow", 1
+            elif rng.random() < cfg.trace_sample_rate:
+                reason, rate = "sampled", round(1 / cfg.trace_sample_rate)
+            else:
+                continue
+            t0 = r["ms"] * 1_000_000
+            t1 = t0 + int(r["dur"] * 1_000_000)
+            if t1 > self.end_ms * 1_000_000:  # request still in flight at `end`: no trace yet
+                continue
+            self.kept[reason] += 1
+            extra = {"SampleRate": rate} if rate > 1 else {}
+            tid, root = r["trace_id"], r["span_id"]
+
+            def span(sid, parent, name, kind, start, end, a, error=""):
+                s = {"traceId": tid, "spanId": sid, "parentSpanId": parent, "name": name,
+                     "kind": KIND[kind], "startTimeUnixNano": str(start), "endTimeUnixNano": str(end),
+                     "attributes": attrs({**a, **extra})}
+                if error:
+                    s["status"] = {"code": STATUS_ERROR, "message": error}
+                return s
+
+            u = r["u"]
+            api = [span(root, "", f"{ep.method} {ep.path}", "server", t0, t1, {
+                "http.request.method": ep.method, "http.route": ep.path, "url.path": r["path"],
+                "http.response.status_code": r["status"], "request_id": r["req_id"],
+                "tenant.id": u.tenant_id, "user.id": u.user_id, "client.address": u.ip},
+                error=f"HTTP {r['status']}" if r["status"] >= 500 else "")]
+            # The db call takes 30–70% of the request, somewhere inside it.
+            # Table from the route: /v1/payroll/runs → payroll_runs, /v1/me → users.
+            segs = [p for p in ep.path.split("/") if p and not p.startswith("{") and p not in ("v1", "export")]
+            table = "users" if segs == ["me"] else "_".join(segs)
+            op = DB_OP.get(ep.method, "SELECT")
+            frac = rng.uniform(0.3, 0.7)
+            d0 = t0 + int((t1 - t0) * rng.uniform(0.05, 0.95 - frac))
+            api.append(span(self.thex(16), root, f"{op} hr.{table}", "client", d0, d0 + int((t1 - t0) * frac), {
+                "db.system.name": "postgresql", "db.namespace": "hr", "db.operation.name": op,
+                "db.collection.name": table, "server.address": "pg-primary.internal.example"}))
+            worker = []
+            if job:
+                q_end = job["queued_ms"] * 1_000_000
+                enq = self.thex(16)
+                msg = {"messaging.system": "rabbitmq", "messaging.destination.name": job["queue"],
+                       "messaging.message.id": job["job_id"]}
+                api.append(span(enq, root, f"publish {job['queue']}", "producer",
+                                q_end - rng.randrange(1, 5) * 1_000_000, q_end,
+                                {**msg, "messaging.operation.type": "send"}))
+                if job["done_ms"] <= self.end_ms:  # worker span only once the job finished
+                    worker.append(span(job["span_id"], enq, f"process {job['queue']}", "consumer",
+                                       job["started_ms"] * 1_000_000, job["done_ms"] * 1_000_000,
+                                       {**msg, "messaging.operation.type": "process",
+                                        "job.type": job["name"], "job.id": job["job_id"],
+                                        "tenant.id": u.tenant_id, "user.id": u.user_id},
+                                       error="job failed" if job["failed"] else ""))
+            res = [(SERVICES["api"], api)] + ([(SERVICES["jobs"], worker)] if worker else [])
+            line = {"resourceSpans": [
+                {"resource": {"attributes": attrs({"service.name": svc, "service.version": cfg.version,
+                                                   "deployment.environment.name": cfg.env})},
+                 "scopeSpans": [{"scope": {"name": "loggen", "version": cfg.version}, "spans": spans}]}
+                for svc, spans in res]}
+            self.out["spans"].append((r["ms"], dumps(line)))
+            self.n_spans += len(api) + len(worker)
+
+    def thex(self, nchars: int) -> str:
+        return f"{self.trng.getrandbits(nchars * 4):0{nchars}x}"
 
     # ---------- driver ----------
     def run(self) -> None:
@@ -244,14 +353,17 @@ class Generator:
             for _ in range(self.count(cfg.bot_per_min * frac)):
                 self.bot(rng.randrange(t0, t1))
             t0 = t1
+        self.traces()
 
     def write(self, out_dir: str) -> dict:
         os.makedirs(out_dir, exist_ok=True)
-        files = {"edge": "edge.log", "auth": "auth.ndjson", "api": "api.ndjson", "jobs": "jobs.ndjson"}
+        files = {"edge": "edge.log", "auth": "auth.ndjson", "api": "api.ndjson", "jobs": "jobs.ndjson",
+                 "spans": "traces.otlp.jsonl"}
         counts, malformed = {}, {}
         for stream, fname in files.items():
             rows = sorted(self.out[stream], key=lambda r: r[0])  # stable: ties keep emit order
-            counts[stream] = len(rows)
+            # counts = rows each stream lands in ClickHouse; a traces line holds several spans.
+            counts[stream] = self.n_spans if stream == "spans" else len(rows)
             # Planted garbage at seeded positions; it takes the timestamp of the row it
             # precedes only for placement, it carries no timestamp of its own.
             n_bad = int(self.cfg.malformed.get(stream, 0)) if rows else 0
@@ -272,6 +384,8 @@ class Generator:
             "window": {"start": start_iso, "end": end_iso},
             "files": files, "counts": counts, "malformed": malformed,
             "services": {k: SERVICES[k] for k in files},
+            "traces": {"count": len(self.out["spans"]), "kept": self.kept,
+                       "sample_rate": self.cfg.trace_sample_rate},
             "scenarios": [], "expected_detections": [],  # filled by J5
         }
         with open(os.path.join(out_dir, "ground_truth.json"), "w", newline="\n") as f:
