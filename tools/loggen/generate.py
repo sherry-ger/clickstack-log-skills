@@ -1,0 +1,285 @@
+"""loggen core generator: deterministic background traffic (spec.md J.2, task J2).
+
+Streams (one file each):
+  edge.log      nginx combined  → logs.nginx_access  (ServiceName 'edge' at load time)
+  auth.ndjson   SSO logins      → logs.auth_events
+  api.ndjson    API gateway     → logs.app_logs      (service api-gateway)
+  jobs.ndjson   job worker      → logs.app_logs      (service job-worker, same trace_id)
+plus ground_truth.json (run id, window, line counts per stream).
+
+Usage:
+  python -m tools.loggen --config tools/loggen/examples/baseline.yaml \
+      [--end 2026-12-15T12:00:00Z] [--seed 7] [--duration 24h] [--out out/loggen]
+
+Determinism: one seeded random.Random drives everything; timestamps are integer
+milliseconds; nothing iterates a set or uses hash(). Same seed + end + duration →
+byte-identical files.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import ipaddress
+import json
+import math
+import os
+import random
+import time
+from dataclasses import dataclass
+
+from .config import Config, Endpoint, load
+
+MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+FIRST = ["dana", "lee", "sam", "alex", "jordan", "riley", "casey", "morgan", "taylor", "jamie",
+         "avery", "quinn", "rowan", "harper", "emery", "parker", "sage", "reese", "blake", "drew"]
+LAST = ["kim", "okafor", "lindqvist", "moreau", "tanaka", "silva", "novak", "haddad", "osei",
+        "brennan", "castillo", "iyer", "fischer", "nakamura", "adeyemi", "petrov", "walsh", "ruiz"]
+USER_AGENTS = [
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_6) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+]
+BOT_AGENTS = [
+    "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+    "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)",
+    "python-requests/2.32.3",
+    "Mozilla/5.0 zgrab/0.x",
+]
+# (path, status) pairs crawlers and scanners hit; the scanner paths 404.
+BOT_PATHS = [("/", 200), ("/robots.txt", 200), ("/sitemap.xml", 200), ("/login", 200),
+             ("/wp-login.php", 404), ("/.env", 404), ("/.git/config", 404), ("/admin", 404)]
+STATIC = ["/static/app.js", "/static/app.css", "/static/vendor.js", "/static/logo.svg", "/favicon.ico"]
+SERVER_ERRORS, CLIENT_ERRORS = [500, 502, 503, 504], [400, 403, 404, 409, 422]
+Z99 = 2.326  # z-score of the 99th percentile; turns (median, p99) into lognormal sigma
+
+
+@dataclass
+class User:
+    tenant_id: str
+    user_id: str
+    username: str
+    role: str
+    ip: str
+    ua: str
+
+
+def iso_ms(ms: int) -> str:
+    s, rem = divmod(ms, 1000)
+    t = time.gmtime(s)
+    return f"{t.tm_year:04d}-{t.tm_mon:02d}-{t.tm_mday:02d}T{t.tm_hour:02d}:{t.tm_min:02d}:{t.tm_sec:02d}.{rem:03d}Z"
+
+
+def nginx_time(ms: int) -> str:
+    # Built by hand: strftime's %b is locale-dependent, which would break byte-identity.
+    t = time.gmtime(ms // 1000)
+    return f"{t.tm_mday:02d}/{MONTHS[t.tm_mon - 1]}/{t.tm_year:04d}:{t.tm_hour:02d}:{t.tm_min:02d}:{t.tm_sec:02d} +0000"
+
+
+def dumps(obj: dict) -> str:
+    return json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+
+
+class Generator:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.rng = random.Random(cfg.seed)
+        self.start_ms = int(cfg.start.timestamp()) * 1000
+        self.end_ms = int(cfg.end.timestamp()) * 1000
+        self.out: dict[str, list[tuple[int, str]]] = {"edge": [], "auth": [], "api": [], "jobs": []}
+        self.users = self._make_users()
+        self.ep_cum = self._cum([e.weight for e in cfg.endpoints])
+        self.sessions: dict[tuple[str, int], str] = {}  # (user_id, day) → session_id
+
+    # ---------- helpers ----------
+    @staticmethod
+    def _cum(weights):
+        acc, out = 0.0, []
+        for w in weights:
+            acc += w
+            out.append(acc)
+        return out
+
+    def hex(self, nchars: int) -> str:
+        return f"{self.rng.getrandbits(nchars * 4):0{nchars}x}"
+
+    def ip_in(self, net: ipaddress.IPv4Network) -> str:
+        # Skip network/broadcast addresses.
+        return str(net.network_address + self.rng.randrange(1, net.num_addresses - 1))
+
+    def lognormal_ms(self, median: float, p99: float) -> float:
+        sigma = math.log(p99 / median) / Z99
+        return self.rng.lognormvariate(math.log(median), sigma)
+
+    def count(self, lam: float) -> int:
+        """Event count for one bucket: floor(lam) plus one more with probability frac(lam).
+        Cheap and deterministic; per-minute noise comes from the ±15% jitter on lam."""
+        n = int(lam)
+        return n + (1 if self.rng.random() < lam - n else 0)
+
+    def emit(self, stream: str, ms: int, line: str) -> None:
+        # Lines past the window end (e.g. a job still running at `end`) are not written.
+        if self.start_ms <= ms <= self.end_ms:
+            self.out[stream].append((ms, line))
+
+    def _make_users(self) -> list[User]:
+        users, seen = [], set()  # `seen` is only membership-tested, never iterated
+        for t in self.cfg.tenants:
+            for i in range(t.users):
+                uid = f"usr_{self.rng.randrange(10000, 100000)}"
+                while uid in seen:
+                    uid = f"usr_{self.rng.randrange(10000, 100000)}"
+                seen.add(uid)
+                name = f"{self.rng.choice(FIRST)}.{self.rng.choice(LAST)}"
+                role = "admin" if i == 0 else ("manager" if self.rng.random() < 0.1 else "employee")
+                users.append(User(t.id, uid, f"{name}{i}@{t.domain}", role,
+                                  self.ip_in(t.cidr), self.rng.choice(USER_AGENTS)))
+        return users
+
+    # ---------- streams ----------
+    def login(self, u: User, ms: int) -> str:
+        """The day's first request triggers an SSO login just before it (sometimes after a
+        failure). Returns the session id shared by that user's API calls that day."""
+        key = (u.user_id, ms // 86_400_000)
+        if key in self.sessions:
+            return self.sessions[key]
+        sid = f"ses_{self.hex(12)}"
+        self.sessions[key] = sid
+        at = ms - self.rng.randrange(5_000, 120_000)
+        if self.rng.random() < self.cfg.login_failure_rate:
+            reason = self.rng.choice(["bad_password", "bad_password", "mfa_timeout"])
+            self.emit("auth", at - self.rng.randrange(10_000, 40_000), dumps({
+                "timestamp": None, "level": "warn", "service": "sso", "event_type": "login",
+                "outcome": "failure", "reason": reason, "tenant_id": u.tenant_id,
+                "user_id": u.user_id, "username": u.username, "client_ip": u.ip,
+                "user_agent": u.ua, "mfa": "", "session_id": "",
+                "message": f"login failure {u.username} {reason}"}))
+        self.emit("auth", at, dumps({
+            "timestamp": None, "level": "info", "service": "sso", "event_type": "login",
+            "outcome": "success", "reason": "", "tenant_id": u.tenant_id, "user_id": u.user_id,
+            "username": u.username, "client_ip": u.ip, "user_agent": u.ua,
+            "mfa": self.rng.choice(["push", "totp"]), "session_id": sid,
+            "message": f"login success {u.username}"}))
+        return sid
+
+    def request(self, ms: int) -> None:
+        cfg, rng = self.cfg, self.rng
+        u = self.users[rng.randrange(len(self.users))]
+        ep: Endpoint = cfg.endpoints[rng.choices(range(len(cfg.endpoints)), cum_weights=self.ep_cum)[0]]
+        sid = self.login(u, ms)
+        path = ep.path.replace("{id}", str(rng.randrange(1000, 100000)))
+        r = rng.random()
+        if r < ep.error_rate:
+            status = rng.choice(SERVER_ERRORS)
+        elif r < ep.error_rate + ep.client_error_rate:
+            status = rng.choice(CLIENT_ERRORS)
+        else:
+            status = 201 if ep.method == "POST" else 200
+        dur = round(self.lognormal_ms(ep.median_ms, ep.p99_ms), 1)
+        trace_id, span_id, req_id = self.hex(32), self.hex(16), f"req_{self.hex(12)}"
+        level = "error" if status >= 500 else ("warn" if status >= 400 else "info")
+        self.emit("api", ms, dumps({
+            "timestamp": None, "level": level, "service": "api-gateway", "version": cfg.version,
+            "env": cfg.env, "trace_id": trace_id, "span_id": span_id, "request_id": req_id,
+            "tenant_id": u.tenant_id, "user_id": u.user_id, "session_id": sid,
+            "client_ip": u.ip, "method": ep.method, "endpoint": ep.path, "path": path,
+            "status": status, "duration_ms": dur, "message": f"{ep.method} {ep.path} {status}"}))
+        size = rng.randrange(80, 400) if status >= 400 else rng.randrange(200, 8000)
+        self.emit("edge", ms, f'{u.ip} - - [{nginx_time(ms)}] "{ep.method} {path} HTTP/1.1" '
+                              f'{status} {size} "https://app.example/" "{u.ua}"')
+        if rng.random() < cfg.static_per_request:
+            sm = ms + rng.randrange(50, 1500)
+            st = rng.choice([200, 200, 200, 304])
+            self.emit("edge", sm, f'{u.ip} - - [{nginx_time(sm)}] "GET {rng.choice(STATIC)} HTTP/1.1" '
+                                  f'{st} {0 if st == 304 else rng.randrange(1000, 90000)} "https://app.example/" "{u.ua}"')
+        if ep.job and status < 400:
+            self.job(ep.job, u, trace_id, req_id, ms + int(dur))
+
+    def job(self, name: str, u: User, trace_id: str, req_id: str, queued_ms: int) -> None:
+        jt = self.cfg.jobs[name]
+        job_id, span_id = f"job_{self.hex(12)}", self.hex(16)
+        wait = round(self.rng.lognormvariate(math.log(jt.wait_median_ms), 0.6), 1)
+        run = round(self.rng.lognormvariate(math.log(jt.run_median_ms), 0.5), 1)
+        failed = self.rng.random() < jt.fail_rate
+        base = {"timestamp": None, "level": "info", "service": "job-worker",
+                "version": self.cfg.version, "env": self.cfg.env, "trace_id": trace_id,
+                "span_id": span_id, "job_id": job_id, "job_type": name, "queue": jt.queue,
+                "request_id": req_id, "tenant_id": u.tenant_id, "user_id": u.user_id}
+        started_ms = queued_ms + int(wait)
+        done_ms = started_ms + int(run)
+        for ms, state, w, r in ((queued_ms, "queued", 0, 0), (started_ms, "started", wait, 0),
+                                (done_ms, "failed" if failed else "succeeded", wait, run)):
+            line = dict(base, state=state, wait_ms=w, run_ms=r, message=f"job {name} {state}")
+            if state == "failed":
+                line["level"] = "error"
+            self.emit("jobs", ms, dumps(line))
+
+    def bot(self, ms: int) -> None:
+        path, status = self.rng.choice(BOT_PATHS)
+        ip = self.ip_in(self.cfg.bot_cidr)
+        self.emit("edge", ms, f'{ip} - - [{nginx_time(ms)}] "GET {path} HTTP/1.1" {status} '
+                              f'{self.rng.randrange(150, 3000)} "-" "{self.rng.choice(BOT_AGENTS)}"')
+
+    # ---------- driver ----------
+    def run(self) -> None:
+        cfg, rng = self.cfg, self.rng
+        t0 = self.start_ms
+        while t0 < self.end_ms:
+            t1 = min(t0 + 60_000, self.end_ms)
+            frac = (t1 - t0) / 60_000  # last bucket may be partial
+            hour = time.gmtime(t0 // 1000).tm_hour
+            lam = cfg.requests_per_min * cfg.diurnal[hour] * frac * rng.uniform(0.85, 1.15)
+            for _ in range(self.count(lam)):
+                self.request(rng.randrange(t0, t1))
+            for _ in range(self.count(cfg.bot_per_min * frac)):
+                self.bot(rng.randrange(t0, t1))
+            t0 = t1
+
+    def write(self, out_dir: str) -> dict:
+        os.makedirs(out_dir, exist_ok=True)
+        files = {"edge": "edge.log", "auth": "auth.ndjson", "api": "api.ndjson", "jobs": "jobs.ndjson"}
+        counts = {}
+        for stream, fname in files.items():
+            rows = sorted(self.out[stream], key=lambda r: r[0])  # stable: ties keep emit order
+            with open(os.path.join(out_dir, fname), "w", newline="\n") as f:
+                for ms, line in rows:
+                    # JSON lines carry "timestamp":null as a placeholder so key order matches
+                    # the json-generic samples; fill it in here from the sort key.
+                    if line.startswith("{"):
+                        line = line.replace('"timestamp":null', f'"timestamp":"{iso_ms(ms)}"', 1)
+                    f.write(line + "\n")
+            counts[stream] = len(rows)
+        start_iso, end_iso = iso_ms(self.start_ms)[:-5] + "Z", iso_ms(self.end_ms)[:-5] + "Z"
+        run_id = hashlib.sha256(f"{self.cfg.seed}|{start_iso}|{end_iso}".encode()).hexdigest()[:12]
+        truth = {
+            "run_id": run_id, "seed": self.cfg.seed,
+            "window": {"start": start_iso, "end": end_iso},
+            "files": files, "counts": counts,
+            "scenarios": [], "expected_detections": [],  # filled by J5
+        }
+        with open(os.path.join(out_dir, "ground_truth.json"), "w", newline="\n") as f:
+            json.dump(truth, f, indent=2, sort_keys=True)
+            f.write("\n")
+        return truth
+
+
+def main(argv=None) -> None:
+    ap = argparse.ArgumentParser(prog="python -m tools.loggen", description=__doc__.split("\n")[0])
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--end", help="ISO 8601 or 'now' (overrides config)")
+    ap.add_argument("--seed", type=int, help="overrides config")
+    ap.add_argument("--duration", help="e.g. 24h (overrides config)")
+    ap.add_argument("--out", default="out/loggen")
+    a = ap.parse_args(argv)
+    cfg = load(a.config, seed=a.seed, end=a.end, duration=a.duration)
+    t = time.monotonic()
+    g = Generator(cfg)
+    g.run()
+    truth = g.write(a.out)
+    print(f"run {truth['run_id']} seed={cfg.seed} {truth['window']['start']} .. {truth['window']['end']} "
+          f"→ {a.out}  {truth['counts']}  ({time.monotonic() - t:.1f}s)")
+
+
+if __name__ == "__main__":
+    main()

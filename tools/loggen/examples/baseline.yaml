@@ -1,0 +1,49 @@
+# Baseline background traffic for a fictional HR/payroll SaaS. No scenarios (J5 adds them).
+# All names, domains and IPs are fictional: .example domains, RFC 5737 address blocks.
+seed: 42
+end: now          # override with --end 2026-12-15T12:00:00Z for reproducible output
+duration: 24h
+version: "2026.12.1"
+env: prod
+
+rate:
+  requests_per_min: 120        # API requests/min at diurnal multiplier 1.0
+  # UTC hourly multipliers: quiet night, business-hours peak.
+  diurnal: [0.15, 0.12, 0.10, 0.10, 0.12, 0.18, 0.30, 0.50, 0.75, 0.95, 1.00, 1.00,
+            0.90, 0.95, 1.00, 0.95, 0.85, 0.70, 0.50, 0.40, 0.32, 0.26, 0.20, 0.17]
+  static_per_request: 0.5      # extra static-asset edge lines per API request
+  bot_per_min: 3               # crawler/scanner edge lines per minute (flat)
+
+errors:
+  server: 0.002                # default 5xx rate per endpoint
+  client: 0.01                 # default 4xx rate per endpoint
+  login_failure: 0.03          # chance a day's first login is preceded by a failure
+
+tenants:
+  - {id: tnt_brightpath, name: Brightpath,     domain: brightpath.example, users: 40, cidr: 198.51.100.0/25}
+  - {id: tnt_harborlane, name: Harbor Lane,    domain: harborlane.example, users: 25, cidr: 203.0.113.0/25}
+  - {id: tnt_cedarfinch, name: Cedar & Finch,  domain: cedarfinch.example, users: 15, cidr: 192.0.2.0/25}
+
+bot_cidr: 198.51.100.128/26
+
+endpoints:
+  - {method: GET,   path: /v1/me,                          weight: 15, median_ms: 15,  p99_ms: 80}
+  - {method: GET,   path: /v1/employees,                   weight: 20, median_ms: 45,  p99_ms: 300}
+  - {method: GET,   path: "/v1/employees/{id}",            weight: 25, median_ms: 35,  p99_ms: 250}
+  - {method: PATCH, path: "/v1/employees/{id}",            weight: 3,  median_ms: 80,  p99_ms: 600,  job: email_notification}
+  - {method: GET,   path: "/v1/employees/{id}/bank_accounts", weight: 2, median_ms: 60, p99_ms: 400}
+  - {method: GET,   path: /v1/payroll/runs,                weight: 8,  median_ms: 110, p99_ms: 900}
+  - {method: POST,  path: /v1/payroll/runs,                weight: 1,  median_ms: 250, p99_ms: 2000, job: payroll_run}
+  - {method: GET,   path: /v1/time_off,                    weight: 10, median_ms: 40,  p99_ms: 250}
+  - {method: POST,  path: /v1/time_off,                    weight: 3,  median_ms: 70,  p99_ms: 500,  job: email_notification}
+  - {method: GET,   path: /v1/benefits,                    weight: 6,  median_ms: 55,  p99_ms: 400}
+  - {method: POST,  path: /v1/reports/export,              weight: 1,  median_ms: 150, p99_ms: 1200, job: report_export}
+  - {method: POST,  path: /v1/payroll/reports/export,      weight: 0.3, median_ms: 180, p99_ms: 1500, job: payroll_report_export}
+
+jobs:
+  - {name: email_notification,    queue: notifications, wait_median_ms: 300,  run_median_ms: 400}
+  - {name: payroll_run,           queue: payroll,       wait_median_ms: 2000, run_median_ms: 45000}
+  - {name: report_export,         queue: exports,       wait_median_ms: 800,  run_median_ms: 8000}
+  - {name: payroll_report_export, queue: exports,       wait_median_ms: 800,  run_median_ms: 20000}
+
+scenarios: []

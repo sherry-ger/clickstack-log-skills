@@ -441,9 +441,10 @@ runbook and prompts.**
 | `logs.sensitive_endpoints` | Endpoint pattern → category (pii, bank, export) | security skill (seed rows, user-editable) | Drives the baseline rule and the export rule's action patterns |
 | `logs.app_logs_scale` | ~1B rows with `app_logs` shape and distributions | server-side `INSERT … SELECT FROM numbers()` | Scale/cost/cardinality evidence only; dropped after use |
 
-`logs.syslog` is unchanged and deliberately has no `TraceId`/`SpanId`: syslog never carries
-trace context. JSON tables keep the §12 policy (`JSON(max_dynamic_paths=128)`); the wizard also
-proposes type hints for detected ID fields (`request_id`, `tenant_id`, `user_id`, `client_ip`).
+`logs.syslog` is unchanged (it has the base `TraceId`/`SpanId` columns, always empty: syslog
+never carries trace context). JSON tables use the canonical schema (Schema Design Principles §2):
+flattened JSON in `LogAttributes`, and the wizard's hints for ID/IP/numeric fields (`request_id`,
+`tenant_id`, `user_id`, `client_ip`, `status`, `duration_ms`) become typed MATERIALIZED columns.
 
 ### J.2 Generator event model (`tools/loggen/`)
 

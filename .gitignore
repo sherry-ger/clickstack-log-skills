@@ -8,3 +8,8 @@ apache.toml
 
 # Vector secrets file (common/scripts/write_vector_secrets.py): holds the ingest password
 clickstack-secrets.json
+
+# Local virtualenv and generated test data (tools/loggen)
+.venv/
+out/
+__pycache__/

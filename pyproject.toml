@@ -1,0 +1,6 @@
+[project]
+name = "clickstack-log-skills-tools"
+version = "0.1.0"
+description = "Helper tools for the ClickStack log skills (loggen test-data generator)"
+requires-python = ">=3.11"
+dependencies = ["pyyaml>=6.0"]

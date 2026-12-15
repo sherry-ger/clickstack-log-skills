@@ -204,6 +204,7 @@ dashboard, and ingestion details.
 │   ├── enrichment/           # GeoIP / user-agent enrichment SQL, shared across skills
 │   └── templates/            # Jinja2 templates for common MV/ingestion patterns
 ├── sample_logs/              # Real-world test data for each log type
+├── tools/loggen/             # Deterministic multi-source log generator (see its README)
 └── .claude/skills/
     ├── clickstack-setup/      # Meta-skill: connect MCPs, validate environment
     ├── clickstack-nginx/      # schema/ ingestion/ mcp/ test/ SKILL.md README.md
