@@ -40,7 +40,7 @@ class CH:
         self.user = env["CLICKHOUSE_USER"]
         self._auth = "Basic " + base64.b64encode(f"{self.user}:{env['CLICKHOUSE_PASSWORD']}".encode()).decode()
 
-    def query(self, sql: str, **settings) -> str:
+    def query(self, sql: str, timeout: int = 300, **settings) -> str:
         url = self.url + ("?" + urllib.parse.urlencode(settings) if settings else "")
         # Every call opens a new TLS connection, and now and then one is cut mid-handshake
         # (SSL UNEXPECTED_EOF). Retry those only for statements that are safe to repeat;
@@ -50,7 +50,7 @@ class CH:
             req = urllib.request.Request(url, data=sql.encode(), method="POST")
             req.add_header("Authorization", self._auth)
             try:
-                return urllib.request.urlopen(req, timeout=300).read().decode()
+                return urllib.request.urlopen(req, timeout=timeout).read().decode()
             except urllib.error.HTTPError as e:
                 raise RuntimeError(f"ClickHouse {e.code}: {e.read().decode()[:600]}") from None
             except (urllib.error.URLError, ConnectionError) as e:
