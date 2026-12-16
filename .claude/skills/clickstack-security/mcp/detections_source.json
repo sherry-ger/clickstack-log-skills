@@ -1,0 +1,30 @@
+{
+  "_description": "HyperDX log source for logs.detections (SKILL.md Step 6). Pass the non-underscore keys to clickstack_save_source after replacing <connectionId> (clickstack_list_sources → connections) and <traceSourceId> (the otel_traces trace source, if any; drop the key otherwise). TraceId on a sensitive_action_after_new_ip_login row is the first export request's trace, so the row opens it.",
+  "_notes": "No metadataMaterializedViews: detections is tiny, attribute discovery reads it directly. LogAttributes repeats rule_id/entity/tenant plus each rule's numbers, so they show up as facets.",
+  "kind": "log",
+  "name": "detections",
+  "connection": "<connectionId>",
+  "databaseName": "logs",
+  "tableName": "detections",
+  "timestampValueExpression": "Timestamp",
+  "displayedTimestampValueExpression": "Timestamp",
+  "defaultTableSelectExpression": "Timestamp, rule_id, entity_type, entity, tenant, event_count, Body",
+  "serviceNameExpression": "ServiceName",
+  "severityTextExpression": "SeverityText",
+  "severityNumberExpression": "SeverityNumber",
+  "bodyExpression": "Body",
+  "implicitColumnExpression": "Body",
+  "eventAttributesExpression": "LogAttributes",
+  "resourceAttributesExpression": "ResourceAttributes",
+  "eventNameExpression": "EventName",
+  "traceIdExpression": "TraceId",
+  "spanIdExpression": "SpanId",
+  "traceSourceId": "<traceSourceId>",
+  "highlightedRowAttributeExpressions": [
+    {"sqlExpression": "rule_id", "alias": "rule"},
+    {"sqlExpression": "entity", "alias": "entity"},
+    {"sqlExpression": "window_start", "alias": "evidence from"},
+    {"sqlExpression": "window_end", "alias": "evidence to"},
+    {"sqlExpression": "evidence", "alias": "evidence"}
+  ]
+}

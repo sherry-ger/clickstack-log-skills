@@ -5,7 +5,12 @@ ServiceNames inside its window). Where the generator knows the exact planted cou
 check asserts equality; the spec's thresholds (spike ≥ N%, < 1% outside, NAT ratio ≥ 0.7,
 p95 elevated only inside the window) are asserted as well.
 
-Usage:  python -m tools.loggen.verify --run out/loggen [--check-env .env.loggen]
+With --security (task J7) it also checks clickstack-security on the attack: the skill's
+ioc_hunt.sql / entity_timeline.sql against the raw tables and the planted kill chain, and
+that each detection rule found exactly the ground-truth entity and no decoy (waiting up
+to --wait seconds for the rules' 5-minute refresh).
+
+Usage:  python -m tools.loggen.verify --run out/loggen [--security] [--check-env .env.loggen]
 Exit status 1 if any check fails.
 """
 from __future__ import annotations
@@ -13,6 +18,8 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from .ch import CH, quote
@@ -22,6 +29,7 @@ SLOW_MIN_RATIO = 0.5   # p95 inside the window ≥ factor × this × p95 outside
 SLOW_HOUR_MAX = 2.0    # no other hour's p95 > this × the outside p95
 SLOW_HOUR_MIN_N = 30   # ignore hours with fewer requests on the endpoint (p95 too noisy)
 SPIKE_MIN_RATIO = 0.8  # injected 5xx share ≥ error_rate × this (sampling slack)
+SECURITY_QUERIES = REPO / ".claude/skills/clickstack-security/queries"
 
 
 def ts(iso: str) -> str:
@@ -33,6 +41,7 @@ class Verifier:
     def __init__(self, ch: CH, truth: dict):
         self.ch, self.t = ch, truth
         w0, w1 = window_sql(truth)
+        self.w0, self.w1 = w0, w1
         self.run = f"Timestamp >= {w0} AND Timestamp <= {w1}"
         self.failed = 0
 
@@ -146,11 +155,90 @@ class Verifier:
                    (nf, ns) == (nat["failures"], nat["successes"]) and ratio >= 0.7,
                    f"{nf} failures, {ns} successes, ratio {ratio:.2f}")
 
+    # ---------- clickstack-security (J7), with --security ----------
+    def security(self, s: dict, wait_s: int) -> None:
+        """Runs the skill's own query files (queries/*.sql) with HTTP query parameters, so
+        what's checked is exactly what ships. Needs the security schema and rules applied."""
+        ip, user, ph = s["attacker_ip"], s["user"], s["phases"]
+        st, exfil, ex = ph["stuffing"], ph["exfil"], ph["export"]
+
+        # 1. ioc_hunt summary = raw tables = planted counts, per source.
+        want = {"auth_events": st["failures"] + 1,                         # failures + the success
+                "nginx_access": st["failures"] + 1 + exfil["requests"] + 1,  # login 401s/200, reads, export
+                "app_logs": exfil["requests"] + 1}                           # reads + export (jobs carry no IP)
+        hunt = {r[0]: (int(r[1]), r[2], r[3]) for r in self.query_file(
+            "ioc_hunt.sql", 0, entity_type="ip", entity=ip, start=self.day(s, -1), end=self.day(s, 2))}
+        raw = {}
+        for src in want:
+            n, a, b = self.q(f"SELECT count(), toString(min(Timestamp)), toString(max(Timestamp)) FROM logs.{src} "
+                             f"WHERE {self.run} AND client_ip = toIPv6({quote(ip)})")
+            raw[src] = (int(n), a, b)
+        self.check("ioc_hunt.sql for the attacker IP: per-source count/first/last = raw tables = planted",
+                   hunt == raw and {k: v[0] for k, v in hunt.items()} == want,
+                   f"hunt {hunt}" + ("" if hunt == raw else f" vs raw {raw}") + f", planted counts {want}")
+
+        # 2. entity_timeline.sql for the compromised user, attack rows in kill-chain order.
+        end = (datetime.fromisoformat(ex["job_done"].rstrip("Z")) + timedelta(seconds=2)).strftime("%Y-%m-%d %H:%M:%S")
+        rows = self.query_file("entity_timeline.sql", 0, entity_type="user", entity=user["user_id"],
+                               start=st["start"].replace("T", " ")[:19], end=end)
+        # columns: Timestamp, source, service, summary, ip_text, user, username, tenant, session, request_id, trace_id
+        phases = []
+        for r in rows:
+            if not (r[4] == ip or r[8] == ph["success"]["session_id"] or r[9] == ex["request_id"]):
+                continue  # the admin's own traffic from home, interleaved
+            label = ("stuffing" if r[1] == "auth_events" and "failure" in r[3] else
+                     "success" if r[1] == "auth_events" else
+                     "job" if r[3].startswith("job ") else
+                     "export" if "export" in r[3] else "pii/bank read")
+            if not phases or phases[-1] != label:
+                phases.append(label)
+        chain = ["stuffing", "success", "pii/bank read", "export", "job"]
+        self.check("entity_timeline.sql for the admin: stuffing → success → pii/bank reads → export → job",
+                   phases == chain, " → ".join(phases) or "no rows")
+
+        # 3. Detections: true positives exactly the ground-truth entities, no decoys. The
+        # rules run every 5 min, so wait for both expected detections first.
+        in_run = f"window_start >= {self.w0} AND window_start <= {self.w1}"
+        expected = {d["rule"]: d["entity"] for d in self.t["expected_detections"] if "entity_type" in d and d["rule"] in
+                    ("credential_stuffing", "sensitive_action_after_new_ip_login")}
+        deadline = time.time() + wait_s
+        while True:
+            got = {}
+            for rule, ent in self.ch.rows(f"SELECT rule_id, entity FROM logs.detections FINAL WHERE {in_run}"):
+                got.setdefault(rule, set()).add(ent)
+            if all(r in got for r in expected) or time.time() > deadline:
+                break
+            time.sleep(20)
+        for rule, ent in expected.items():
+            self.check(f"detections {rule}: exactly {{{ent}}} (true positive, no false positives)",
+                       got.get(rule) == {ent}, f"{sorted(got.get(rule, []))}")
+        decoys = {d["entity"] for d in self.t["expected_non_detections"]}
+        hit = decoys & got.get("credential_stuffing", set())
+        self.check("decoys (crawler, NAT) not detected", not hit, f"{sorted(hit) or 'none'}")
+        n, n_final = self.q(f"SELECT (SELECT count() FROM logs.detections WHERE {in_run}), "
+                            f"(SELECT count() FROM logs.detections FINAL WHERE {in_run})")
+        self.check("detections: no duplicate keys (count = count FINAL)", int(n) == int(n_final), f"{n} vs {n_final}")
+
+    def day(self, s: dict, offset: int) -> str:
+        """Window start day + offset days, as a DateTime parameter."""
+        d = datetime.fromisoformat(self.t["window"]["start"].rstrip("Z")).replace(hour=0, minute=0, second=0)
+        return (d + timedelta(days=offset)).strftime("%Y-%m-%d %H:%M:%S")
+
+    def query_file(self, name: str, index: int, **params) -> list[list]:
+        """Statement `index` of a security query file, run with ClickHouse query parameters."""
+        text = (SECURITY_QUERIES / name).read_text()
+        stmts = [st for st in ("\n".join(l for l in text.splitlines() if not l.lstrip().startswith("--"))).split(";")
+                 if st.strip()]
+        return self.ch.rows(stmts[index], **{f"param_{k}": v for k, v in params.items()})
+
 
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--run", required=True)
     ap.add_argument("--check-env", default=str(REPO / ".env.loggen"))
+    ap.add_argument("--security", action="store_true",
+                    help="also check clickstack-security: ioc_hunt, entity_timeline, detections")
+    ap.add_argument("--wait", type=int, default=420, help="seconds to wait for detections (rules refresh every 5 min)")
     a = ap.parse_args(argv)
     truth = json.loads((Path(a.run) / "ground_truth.json").read_text())
     v = Verifier(CH(a.check_env), truth)
@@ -159,6 +247,8 @@ def main(argv=None) -> None:
         print("no scenarios in this run; nothing to verify")
     for s in truth["scenarios"]:
         getattr(v, s["name"])(s)
+        if a.security and s["name"] == "account_takeover_exfil":
+            v.security(s, a.wait)
     print(f"{'all checks passed' if not v.failed else f'{v.failed} check(s) FAILED'}")
     sys.exit(1 if v.failed else 0)
 

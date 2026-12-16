@@ -14,6 +14,7 @@ alerts, all via MCP.
 | `clickstack-apache` | ✅ live-validated — Vector, Fluent Bit, Fluentd | "ingest apache logs" |
 | `clickstack-syslog` | ✅ live-validated (incl. SSH Auth) — Vector, Fluent Bit, Fluentd, OTel gateway | "set up syslog" |
 | `clickstack-json-generic` | ✅ live-validated — Vector, Fluent Bit, Fluentd | "ingest json logs" |
+| `clickstack-security` | ✅ live-validated on a planted attack — 2 detection rules (refreshable MVs), IOC index, entity timeline | "clickstack security", "hunt an IP" |
 
 "Live-validated" means schema, dashboard, and alerts were applied to real
 ClickHouse Cloud and verified with test data — not just authored. See
@@ -156,6 +157,7 @@ itself via the connected MCP servers.
 | `clickstack-apache` | "ingest apache logs", "set up apache logs" |
 | `clickstack-syslog` | "set up syslog", "ssh auth logs", "ssh brute force detection" |
 | `clickstack-json-generic` | "ingest json logs", "unknown schema json logs" |
+| `clickstack-security` | "detection rules", "credential stuffing detection", "hunt an IP", "entity timeline" |
 
 (Full trigger-phrase lists are in each skill's `SKILL.md` frontmatter.)
 
@@ -211,7 +213,8 @@ dashboard, and ingestion details.
     ├── clickstack-nginx/      # schema/ ingestion/ mcp/ test/ SKILL.md README.md
     ├── clickstack-apache/     # (same structure)
     ├── clickstack-syslog/     # (same structure, plus an SSH Auth sub-variant)
-    └── clickstack-json-generic/  # (same structure, plus a schema-detection wizard)
+    ├── clickstack-json-generic/  # (same structure, plus a schema-detection wizard)
+    └── clickstack-security/   # schema/ rules/ queries/ mcp/ test/ — detections + hunting over logs.*
 ```
 
 Every `clickstack-*` skill directory follows the same internal shape:

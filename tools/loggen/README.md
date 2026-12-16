@@ -102,6 +102,11 @@ CLICKHOUSE_HOST=... CLICKHOUSE_ADMIN_PASSWORD=... .venv/bin/python -m tools.logg
   affected UTC days from the view's target and re-runs the view's own SELECT over the
   remaining base rows. Exact for every rollup type; other data on those days is untouched.
   If it's interrupted, re-run it: every step deletes before it inserts.
+  `logs.ioc_index` (clickstack-security) is shared by several tables; its rows carry the
+  base table in `source`, and cleanup rebuilds one source at a time. Refreshable MVs (the
+  security rules) are skipped; a full cleanup deletes the run's `logs.detections` rows
+  after the base rows. A `--targets` cleanup keeps them: the remaining evidence would be
+  re-detected with a new Timestamp and re-fire alerts.
 - **Reloading the same files:** ClickHouse drops insert blocks identical to ones stored in
   the last hour (`replicated_deduplication_window_seconds = 3600`), even after cleanup, and
   loggen output is deterministic. `load` refuses a run loaded less than an hour ago;
@@ -147,4 +152,13 @@ before `--end` (default 24 h window ending 12:00 UTC: attack 06:00, deploy 08:00
     from a new IP;
   - the export job shares the request's trace_id, and the trace is in `otel_traces`;
   - crawler: 0 auth events; NAT: ratio ≥ 0.7.
+- **verify.py --security (J7):** runs clickstack-security's own query files with the
+  run's values. Checks:
+  - `ioc_hunt.sql` per-source count and first/last seen for the attacker IP equal the raw
+    tables and the planted arithmetic;
+  - `entity_timeline.sql` for the admin reads stuffing → success → pii/bank → export → job;
+  - each rule's detections are exactly the ground-truth entity, with no decoys and no
+    duplicate keys.
+
+  It waits up to `--wait` seconds (default 420) for the rules' 5-minute refresh.
 - Only scenario logins write `/sso/login` edge lines; background SSO logins have none.

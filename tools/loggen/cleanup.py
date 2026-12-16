@@ -47,6 +47,11 @@ def views_on(ch: CH, table: str) -> list[tuple[str, str, str]]:
     for name, create, select in ch.rows(
             "SELECT name, create_table_query, as_select FROM system.tables "
             "WHERE database = 'logs' AND engine = 'MaterializedView' ORDER BY name"):
+        # Refreshable MVs (clickstack-security rules) aren't rollups of the inserted
+        # block; re-running their SELECT by day would wipe logs.detections. Skipped here;
+        # main() handles detections.
+        if re.search(r"\bREFRESH\b", create):
+            continue
         if re.search(rf"\bFROM logs\.{table}\b(?!_)", select):
             out.append((name, re.search(r"\bTO logs\.(\w+)", create).group(1), select))
     return out
@@ -62,11 +67,16 @@ def rebuild(ch: CH, table: str, view: str, target: str, select: str, d0: str, d1
     cols = ", ".join(f"`{c}`" for c in base_cols)
     sub = f"(SELECT {cols} FROM logs.{table} WHERE Timestamp >= {d0} AND Timestamp < {d1})"
     body = re.sub(rf"\bFROM logs\.{table}\b(?!_)", f"FROM {sub}", select, count=1)
-    ch.query(f"DELETE FROM logs.{target} WHERE Timestamp >= {d0} AND Timestamp < {d1}",
-             lightweight_deletes_sync=2)
+    # A rollup shared by several base tables (logs.ioc_index) tags each row with its
+    # base table in `source`; rebuild only this table's share, or the other sources'
+    # rows for those days would be deleted and never recomputed.
+    shared = bool(ch.rows(f"SELECT 1 FROM system.columns WHERE database = 'logs' "
+                          f"AND table = '{target}' AND name = 'source'"))
+    scope = f"Timestamp >= {d0} AND Timestamp < {d1}" + (f" AND source = '{table}'" if shared else "")
+    ch.query(f"DELETE FROM logs.{target} WHERE {scope}", lightweight_deletes_sync=2)
     # INSERT … SELECT maps by position, so name the view's output columns explicitly.
     ch.query(f"INSERT INTO logs.{target} ({', '.join(f'`{c}`' for c in view_cols)}) {body}")
-    return ch.scalar(f"SELECT count() FROM logs.{target} WHERE Timestamp >= {d0} AND Timestamp < {d1}")
+    return ch.scalar(f"SELECT count() FROM logs.{target} WHERE {scope}")
 
 
 def main(argv=None) -> None:
@@ -99,6 +109,19 @@ def main(argv=None) -> None:
                         if has_svc else None)
             print(f"    {target}: rebuilt {n} rows for those days"
                   + (f", run rows left {run_left}" if has_svc else " (no ServiceName; recomputed from base)"))
+    # Detections (clickstack-security) derived from the run: their evidence windows lie in
+    # the run's synthetic window. Deleted after the base rows, so the next rule refresh
+    # can't re-detect them. A refresh already in flight could still insert one; re-run.
+    # Only on a full cleanup: with --targets some evidence stays, and a deleted detection
+    # would be re-detected with a new Timestamp (re-firing its alert).
+    has_detections = ch.rows("SELECT 1 FROM system.tables WHERE database = 'logs' AND name = 'detections'")
+    if has_detections and a.targets:
+        print("  detections: kept (partial --targets cleanup; run a full cleanup to remove them)")
+    elif has_detections:
+        in_run = f"window_start >= {w0} AND window_start <= {w1}"
+        before = ch.scalar(f"SELECT count() FROM logs.detections WHERE {in_run}")
+        ch.query(f"DELETE FROM logs.detections WHERE {in_run}", lightweight_deletes_sync=2)
+        print(f"  detections: deleted {before}, left {ch.scalar(f'SELECT count() FROM logs.detections WHERE {in_run}')}")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,48 @@
+{
+  "_doc": [
+    "Per-table entity mapping: which column/expression of each log table holds each entity.",
+    "render_entity_sql.py turns it into (1) one MV per table feeding logs.ioc_index and",
+    "(2) the logs.entity_events UNION ALL view. Omitted fields render as '' (or :: for ip).",
+    "ip must be an IPv6-typed column (every skill's client_ip). Expressions may use any",
+    "column of the table, typed or LogAttributes['...'].",
+    "index_entities: the entity types written to logs.ioc_index. tenant/session/request_id",
+    "are in the view (for timelines and drill-downs) but not indexed: request/trace ids are",
+    "unique per row, so an hourly index of them saves nothing.",
+    "To add a table: add an entry here (it must exist in ClickHouse), re-render, re-apply."
+  ],
+  "index_entities": ["ip", "user", "username"],
+  "tables": {
+    "nginx_access": {
+      "ip": "client_ip",
+      "username": "remote_user",
+      "summary": "concat(request_method, ' ', request_uri, ' ', toString(status))"
+    },
+    "apache_access": {
+      "ip": "client_ip",
+      "username": "remote_user",
+      "summary": "concat(request_method, ' ', request_uri, ' ', toString(status))"
+    },
+    "syslog": {
+      "ip": "client_ip",
+      "username": "ssh_user",
+      "summary": "concat(hostname, ' ', appname, ': ', message)"
+    },
+    "auth_events": {
+      "ip": "client_ip",
+      "user": "user_id",
+      "username": "username",
+      "tenant": "tenant_id",
+      "session": "session_id",
+      "summary": "concat('login ', LogAttributes['outcome'], if(LogAttributes['reason'] != '', concat(' (', LogAttributes['reason'], ')'), ''), ' ', username)"
+    },
+    "app_logs": {
+      "ip": "client_ip",
+      "user": "user_id",
+      "tenant": "tenant_id",
+      "session": "LogAttributes['session_id']",
+      "request_id": "request_id",
+      "trace_id": "TraceId",
+      "summary": "if(job_id != '', concat('job ', LogAttributes['job_type'], ' ', LogAttributes['state'], ' ', job_id), concat(LogAttributes['method'], ' ', LogAttributes['endpoint'], ' ', toString(status)))"
+    }
+  }
+}
