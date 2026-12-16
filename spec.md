@@ -410,7 +410,7 @@ SSH auth log lines are standard syslog messages emitted by `sshd`. They land in 
 - show cost and cardinality at scale.
 
 A security + observability demo needs all four; its first consumer is a 60-min technical demo.
-**Everything is built as reusable capability. `demo_rippling/` holds only a scenario config, a
+**Everything is built as reusable capability. `demo/` holds only a scenario config, a
 runbook and prompts.**
 
 **Decisions (2026-12-15):**
@@ -539,12 +539,27 @@ A plain MV only sees the inserted block, so windowed and sequence rules need ref
 - **Scale note:** extrapolates a stated uncompressed daily volume (e.g. 200 TB/day) to on-disk
   size at 30/90/365-day retention, and states that synthetic data compresses differently from
   real data.
-- The scale table is dropped after the demo.
+- The scale table (250M rows after a 150M demo append, TTL raised to 90 days) is kept for
+  the demo and dropped after it.
 
-### J.6 Demo consumer (`demo_rippling/`)
+### J.6 Demo consumer (`demo/`)
 
-Only: `scenario.yaml` (fictional tenants and people), `DEMO_RUNBOOK.md` (technical 60-min
-script, pre-demo steps, exact agentic prompts, fallbacks) and `prompts.md`. No code.
+Rescoped on 2026-12-16 for a Friday 2026-12-18 call. The call is 60 min, of which 30 min is
+content, for a logging audience with security people present.
+- **Contents:** `DEMO_RUNBOOK.md` (agenda, T-minus pre-demo timeline, reset) and two
+  storyline files. No code.
+- **Agenda:**
+
+  | Minutes | Segment |
+  |---|---|
+  | 3 | Context |
+  | 15 | Incident investigation (J9 path, live on `spike_now` data) |
+  | 10 | Scale and cost (live on the 250M-row `logs.app_logs_scale`, registered as a HyperDX source with no alerts, plus SCALE_NOTE sizing) |
+  | 2 | Buffer |
+
+- **Each step** lists the verbatim prompt, the expected MCP tool path and answer, talking points
+  and a fallback.
+- **Deferred:** live onboarding, the security hunt storyline, and a full 60-min session.
 
 ### J.7 Out of scope
 

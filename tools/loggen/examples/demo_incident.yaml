@@ -1,0 +1,24 @@
+# Live-demo incident (task J11): 26h of history and a deploy spike that is still running
+# while the demo happens. Pass --end = storyline start + 30 min. Data in the future is
+# fine: HyperDX and the alert only look at windows up to "now", so rows "arrive" as the
+# clock reaches them.
+#
+# Why not spike_now.yaml: its data stops at load time, so only one 5-min alert window holds
+# the spike and the alert can resolve before the presenter gets to it. It also has 1h of
+# history, so service_health has no "vs yesterday" baseline and emerging_signals has no 24h.
+#
+# Spike: end-55m .. end, so with --end = S+30m it runs S-25m .. S+30m (S = storyline start).
+# Load only app_logs + traces, so the nginx alerts can't trip:
+#   python -m tools.loggen --config tools/loggen/examples/demo_incident.yaml --end <S+30m> --out out/demo_incident
+#   python -m tools.loggen.load    --run out/demo_incident --targets app_logs,traces
+#   python -m tools.loggen.cleanup --run out/demo_incident --targets app_logs,traces
+extends: baseline.yaml
+duration: 26h
+
+scenarios:
+  - name: deploy_spike
+    offset: 55m
+    duration: 55m
+    version: "2026.12.2"
+    error_rate: 0.3
+    endpoints: ["GET /v1/employees", "GET /v1/employees/{id}", "PATCH /v1/employees/{id}"]

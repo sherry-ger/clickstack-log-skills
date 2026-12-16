@@ -111,6 +111,11 @@ CLICKHOUSE_HOST=... CLICKHOUSE_ADMIN_PASSWORD=... .venv/bin/python -m tools.logg
   the last hour (`replicated_deduplication_window_seconds = 3600`), even after cleanup, and
   loggen output is deterministic. `load` refuses a run loaded less than an hour ago;
   regenerate with a different `--end`/`--seed` instead.
+- **`--follow` (live demos):** for a run whose `--end` is in the future. Lines dated up to
+  now load at once, and each later line is appended to the agent's input file when its time
+  comes (a trace line when its last span ends), so ClickHouse never holds a future-dated row.
+  It runs until the run's end. Ctrl-C or SIGTERM stops the agents cleanly; then run cleanup.
+  Used by `examples/demo_incident.yaml` (see `demo/DEMO_RUNBOOK.md`).
 - Don't run cleanup while agents write to the same tables and days, and only for days
   inside the base tables' 30-day TTL (it refuses older windows).
 

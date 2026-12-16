@@ -13,6 +13,12 @@ SIGTERM so they flush and exit.
 
 Usage:
     python -m tools.loggen.load --run out/loggen [--env-file .env] [--check-env .env.loggen]
+    python -m tools.loggen.load --run out/demo --targets app_logs,traces --follow   # live demo
+
+--follow replays a run whose --end is in the future in real time: lines dated up to now load
+at once, and each later line is appended to the agent's input file when its time comes. No
+future-dated row ever exists in ClickHouse. It runs until the run's end; Ctrl-C stops it (the
+agents get SIGTERM and flush). Don't run cleanup on the same run while it is following.
 
 Vector authenticates as the insert-only ingest user (.env, via a temporary secrets
 file deleted at the end); otelcol gets the same credentials through its environment. Row counts use the clickstack_loggen user (.env.loggen).
@@ -29,8 +35,10 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 from .ch import CH, quote, read_env
@@ -126,6 +134,61 @@ def rewrite_otelcol(text: str, work: Path) -> str:
     return sub_once(r'/var/log/otelcol/(?=traces_dead_letter\.json$)', f"{work}/", text, "dead-letter path")
 
 
+NGINX_TS = re.compile(r"\[(\d{2}/\w{3}/\d{4}:\d{2}:\d{2}:\d{2} [+-]\d{4})\]")
+
+
+def line_ts_ms(line: str) -> int | None:
+    """Event time of one stream line in epoch ms, or None if it can't be read (a planted
+    malformed line: fed up front so the dead-letter check still sees it)."""
+    try:
+        d = json.loads(line)
+    except ValueError:
+        m = NGINX_TS.search(line)  # edge.log, nginx combined
+        return int(datetime.strptime(m.group(1), "%d/%b/%Y:%H:%M:%S %z").timestamp() * 1000) if m else None
+    if not isinstance(d, dict):
+        return None
+    if "timestamp" in d:  # api / jobs / auth ndjson
+        try:
+            return int(datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).timestamp() * 1000)
+        except (AttributeError, ValueError):
+            return None
+    # One OTLP line is one whole trace: release it when its last span has ended, so no span
+    # is ever in the future.
+    ends = [int(sp["endTimeUnixNano"]) for rs in d.get("resourceSpans", [])
+            for ss in rs.get("scopeSpans", []) for sp in ss.get("spans", []) if "endTimeUnixNano" in sp]
+    return max(ends) // 1_000_000 if ends else None
+
+
+def split_for_follow(src: Path, dst: Path, now_ms: int) -> list[tuple[int, str]]:
+    """Write the lines dated up to now to dst; return the later ones, oldest first."""
+    past, future = [], []
+    with open(src) as f:
+        for line in f:
+            ts = line_ts_ms(line)
+            if ts is not None and ts > now_ms:
+                future.append((ts, line))
+            else:
+                past.append(line)
+    dst.write_text("".join(past))
+    future.sort(key=lambda r: r[0])
+    return future
+
+
+def feed(pending: dict[Path, list[tuple[int, str]]], stop: threading.Event) -> None:
+    """Append each pending line to its file once its timestamp has passed (1 s resolution)."""
+    while any(pending.values()) and not stop.is_set():
+        now_ms = time.time() * 1000
+        for path, rows in pending.items():
+            n = 0
+            while n < len(rows) and rows[n][0] <= now_ms:
+                n += 1
+            if n:
+                with open(path, "a") as f:
+                    f.write("".join(line for _, line in rows[:n]))
+                del rows[:n]
+        stop.wait(1)
+
+
 def otelcol_bin() -> str:
     found = shutil.which("otelcol-contrib") or (str(OTELCOL_LOCAL) if OTELCOL_LOCAL.exists() else None)
     if not found:
@@ -141,6 +204,8 @@ def main(argv=None) -> None:
     ap.add_argument("--stall", type=int, default=60, help="stop after this many seconds without progress")
     ap.add_argument("--targets", help="comma list of target names (nginx, app_logs, auth_events, traces); "
                                       "default all. E.g. a now-dated spike without tripping nginx alerts")
+    ap.add_argument("--follow", action="store_true",
+                    help="replay in real time: lines dated after now are fed when their time comes")
     a = ap.parse_args(argv)
     targets = select_targets(a.targets)
     run = Path(a.run).resolve()
@@ -162,6 +227,28 @@ def main(argv=None) -> None:
     work_root = Path(tempfile.mkdtemp(prefix="loggen-load-"))
     secrets = work_root / "secrets.json"
     procs = {}
+    # --follow: the agents read copies in feed/ holding only the lines dated up to now; the
+    # feeder thread appends the rest as their time comes. Without it they read the run's files.
+    pending: dict[Path, list[tuple[int, str]]] = {}
+    stop_feed = threading.Event()
+    feed_dir = work_root / "feed"
+    if a.follow:
+        feed_dir.mkdir()
+        now_ms = int(time.time() * 1000)
+        for t in targets:
+            for s in t.streams:
+                name = truth["files"][s]
+                pending[feed_dir / name] = split_for_follow(run / name, feed_dir / name, now_ms)
+        print(f"follow: {sum(len(v) for v in pending.values()):,} lines to feed until {truth['window']['end']}")
+    src = feed_dir if a.follow else run
+    interrupted = False
+
+    # Ctrl-C and SIGTERM both take the clean stop path below. SIGINT is reset explicitly
+    # because a job started in the background by a shell inherits it as ignored.
+    def _stop(signum, frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, _stop)
     try:
         subprocess.run([sys.executable, "-I", str(REPO / "common/scripts/write_vector_secrets.py"),
                         "--env-file", a.env_file, "--out", str(secrets)], check=True, capture_output=True)
@@ -173,18 +260,20 @@ def main(argv=None) -> None:
                 (work / "config.yaml").write_text(rewrite_otelcol(t.config.read_text(), work))
                 ch_env = {k: v for k, v in read_env(a.env_file).items()
                           if k in ("CLICKHOUSE_HOST", "CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD")}
-                env = dict(os.environ, **ch_env, TRACES_FILE=str(run / truth["files"]["spans"]))
+                env = dict(os.environ, **ch_env, TRACES_FILE=str(src / truth["files"]["spans"]))
                 cmd = [otelcol, "--config", str(work / "config.yaml")]
             else:
                 cfg = rewrite(t.config.read_text(), work, secrets,
-                              [run / truth["files"][s] for s in t.streams])
+                              [src / truth["files"][s] for s in t.streams])
                 (work / "config.yaml").write_text(cfg)
                 env = dict(os.environ, **t.env)
                 cmd = ["vector", "-c", str(work / "config.yaml")]
             procs[t.name] = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env)
+        if a.follow:
+            threading.Thread(target=feed, args=(pending, stop_feed), daemon=True).start()
 
         # Drain: poll until every table holds its expected rows, or nothing moved for --stall s.
-        counts, last_change, prev = {}, time.monotonic(), None
+        counts, last_change, prev, last_print = {}, time.monotonic(), None, time.monotonic()
         while True:
             time.sleep(3)
             for name, p in procs.items():
@@ -194,13 +283,22 @@ def main(argv=None) -> None:
                       for t in targets}
             if counts == expected:
                 break
-            if counts != prev:
+            if a.follow and time.monotonic() - last_print >= 60:
+                print(f"  {time.strftime('%H:%M:%S', time.gmtime())} UTC loaded {counts}", flush=True)
+                last_print = time.monotonic()
+            # While lines are still waiting for their time, an unchanged count isn't a stall.
+            if counts != prev or any(pending.values()):
                 prev, last_change = counts, time.monotonic()
             elif time.monotonic() - last_change > a.stall:
                 print(f"stalled at {counts}, expected {expected}. If these files (same seed and end) "
                       f"were loaded recently: {DEDUP_HINT}")
                 break
+    except KeyboardInterrupt:
+        # Ctrl-C is how a --follow replay is stopped early; the finally below still stops
+        # the agents (SIGTERM, so they flush) and deletes the secrets file.
+        interrupted = True
     finally:
+        stop_feed.set()
         for p in procs.values():
             if p.poll() is None:
                 p.send_signal(signal.SIGTERM)
@@ -210,6 +308,11 @@ def main(argv=None) -> None:
             except subprocess.TimeoutExpired:
                 p.kill()
         secrets.unlink(missing_ok=True)
+    if interrupted:
+        shutil.rmtree(work_root, ignore_errors=True)
+        print(f"stopped by Ctrl-C at {time.strftime('%H:%M:%S', time.gmtime())} UTC; agents stopped. "
+              f"Run cleanup to remove the rows loaded so far.")
+        return
 
     # Report, keep logs and dead letters with the run, and prove the password leaked nowhere.
     password = read_env(a.env_file).get("CLICKHOUSE_PASSWORD", "")
