@@ -138,6 +138,50 @@ The tiles query the typed columns, so they work the same for every agent. Replac
 `"<connectionId>"` placeholder with the real connection id from `clickstack_list_sources`
 before calling `clickstack_save_dashboard`.
 
+After creation, verify:
+```
+clickstack_get_dashboard  →  confirm "Apache Overview" exists with the expected tile count
+clickstack_query_tile     →  run each tile (empty results are OK before data ingestion)
+```
+
+If ClickStack MCP is not connected:
+- Output the contents of `mcp/dashboard.json` with instructions: "Save this file and
+  use the HyperDX API or UI to create the dashboard manually."
+
+---
+
+## Step 6 — Create alerts
+
+If ClickStack MCP is connected:
+
+First, call `clickstack_get_webhook` and show the user available webhook destinations.
+Ask which webhook to use for alert notifications (or `null` to skip notifications).
+
+Then call `clickstack_save_alert` twice with `mcp/alerts.json`. Its `tileId`/`dashboardId`
+values point at the dashboard from Step 5 — if you re-created the dashboard rather than
+reusing the recorded ID, substitute the new IDs.
+
+1. High 5xx Error Rate — fires if 5xx rate > 5% in 5 min
+2. High P95 Latency — fires if P95 > 2000ms in 5 min
+   Note to user: "This alert will not fire until you add %D to your Apache
+   LogFormat (combined format has no latency field)."
+
+The file also carries a third, **non-implementable** parse-failure entry (`alert_dead_letter`).
+Do not attempt to create it via `clickstack_save_alert`. The dead letter is a local file, not a
+table. Surface the Prometheus rule in the file to the user instead.
+
+Verify:
+```
+clickstack_get_alert  →  confirm both alerts exist
+```
+
+If ClickStack MCP is not connected:
+- Output the contents of `mcp/alerts.json` with instructions for manual creation.
+
+---
+
+## Step 7 — Output ingestion config
+
 Based on the user's answer in Step 2:
 
 **Vector (default):**
@@ -192,6 +236,39 @@ Tell the user:
 7. Open "Apache Overview" in HyperDX and confirm tiles are populated.
 8. If the Step 4 source was registered, open the HyperDX Search tab and confirm
    apache logs appear there too. If deferred, that's expected to be empty — not a bug.
+
+## Step 9 — Pattern discovery (first look at the data)
+
+Once rows are flowing and the Step 4 source is registered, give the user a first look at what
+is in the table, using the ClickStack MCP builder tools (not `clickstack_sql`):
+
+1. Get the source id: `clickstack_list_sources` → the `apache_access` source.
+2. `clickstack_event_patterns` on that source: `topN: 5`, `startTime` = now − 1h, `endTime` = now.
+   Use `where: "status >= 400"`, `whereLanguage: "sql"`. An access-log line differs
+   mainly by IP, path and user agent, so unfiltered patterns come back grouped by browser family,
+   and mining `request_uri` gives one cluster per ID-bearing path. Filtered to errors, the
+   patterns separate scanners (e.g. `GET <*> 404 ... "python-requests/..."` probing `/.env`,
+   `/.git/config`) from real client errors (live-checked 2026-12-15 on a loggen run).
+3. Only if the table holds more than 24h of data (`SELECT min(Timestamp) FROM logs.apache_access` is
+   older than now − 24h), also run `clickstack_emerging_signals` with the last hour as the current
+   window (`currentStartTime` = now − 1h, `currentEndTime` = now) and the 24h before it as the
+   baseline (`baselineStartTime` = now − 25h, `baselineEndTime` = now − 1h). With less history the
+   baseline is mostly empty, so every pattern looks "new"; skip the call.
+   Pass the same `where` filter as step 2. On access logs this finds new request or client
+   shapes (a new scanner, user agent or method), **not** error-rate changes. See the limit below.
+4. Report the 5 patterns (template, estimated count, share) and any emerging or disappeared
+   patterns. Empty emerging/disappeared lists are a valid answer ("nothing new"). To show the raw
+   rows behind a pattern, call `clickstack_search` with the same source and time range,
+   `where` = the pattern's `whereSnippet`, `whereLanguage: "sql"`.
+
+**Limit (live-tested 2026-12-15):** in an access-log line the status code is one token among
+many varying ones (IP, path, user agent), so a 5xx spike does not form its own pattern. On a loggen
+run with 378 planted 5xx (30% of three endpoints for 20 min), `clickstack_emerging_signals` as
+above returned no emerging pattern. Truncating with `maxBodyChars` (90 / 100 / 120) flagged the
+spike only at some cut lengths, so don't rely on it. For "are errors up?", count on the typed
+column: `clickstack_timeseries` with `where: "status >= 500"`, or the Step 6 alerts.
+
+Counts are estimates from a sample; use `clickstack_table` when the user needs exact numbers.
 
 ---
 

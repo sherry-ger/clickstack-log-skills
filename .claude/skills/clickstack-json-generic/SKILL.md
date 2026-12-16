@@ -311,6 +311,32 @@ flattened one (Vector: `.LogAttributes = parsed` in step 7).
 8. Open the overview dashboard in HyperDX and confirm the tiles are populated.
 9. Optionally write custom tiles for your fields (`test/validate.sql` Section 2).
 
+## Step 10 — Pattern discovery (first look at the data)
+
+Once rows are flowing and the Step 4 source is registered, give the user a first look at what
+is in the table, using the ClickStack MCP builder tools (not `clickstack_sql`):
+
+1. Get the source id: `clickstack_list_sources` → the `<table>` source.
+2. `clickstack_event_patterns` on that source: `topN: 5`, `startTime` = now − 1h, `endTime` = now.
+   Set `bodyExpression` to the message field from the Step 3 mapping, e.g.
+   `"LogAttributes['message']"`, and `where: "LogAttributes['message'] != ''"`,
+   `whereLanguage: "sql"`. `Body` holds the whole JSON object, so Drain on it clusters on JSON
+   shape and IDs (42 noisy clusters on a loggen app_logs hour) instead of messages (13 clean
+   templates such as `GET <*> 200`, `job <*> succeeded` with the message field). If there is no
+   message field, use the most descriptive string attribute.
+3. Only if the table holds more than 24h of data (`SELECT min(Timestamp) FROM logs.<table>` is
+   older than now − 24h), also run `clickstack_emerging_signals` with the last hour as the current
+   window (`currentStartTime` = now − 1h, `currentEndTime` = now) and the 24h before it as the
+   baseline (`baselineStartTime` = now − 25h, `baselineEndTime` = now − 1h). With less history the
+   baseline is mostly empty, so every pattern looks "new"; skip the call.
+   Pass the same `bodyExpression` and `where` as step 2.
+4. Report the 5 patterns (template, estimated count, share) and any emerging or disappeared
+   patterns. Empty emerging/disappeared lists are a valid answer ("nothing new"). To show the raw
+   rows behind a pattern, call `clickstack_search` with the same source and time range,
+   `where` = the pattern's `whereSnippet`, `whereLanguage: "sql"`.
+
+Counts are estimates from a sample; use `clickstack_table` when the user needs exact numbers.
+
 ---
 
 ## Fallback behaviour

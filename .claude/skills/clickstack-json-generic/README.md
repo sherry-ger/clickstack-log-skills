@@ -267,6 +267,76 @@ worked `LogAttributes['key']` examples on the reference sample's fields.
 
 ---
 
+## Pattern discovery and agentic debugging
+
+`SKILL.md` Step 10 runs `clickstack_event_patterns` (top 5, last hour) on the new source, and
+`clickstack_emerging_signals` (last hour vs the 24h before) once the table has more than 24h of
+data. Mine the message field (`bodyExpression: "LogAttributes['message']"`), not `Body`:
+`Body` is the whole JSON object, so Drain clusters on JSON shape and IDs. On one hour of
+loggen `app_logs`, `Body` gave 42 noisy clusters; the message field gave 13 clean templates
+(`GET <*> 200`, `job <*> succeeded`, `POST <*> 201`, ...).
+
+The same MCP tools answer incident questions without SQL. Test setup (2026-12-15): a
+`tools/loggen` run, seed 49, covering 2026-12-14 UTC, loaded into `app_logs`, `nginx_access` and
+`otel_traces`. Two fresh agents were given only the question, the day's time range and the
+ClickStack MCP. They were told not to read the repo or ground truth and to use builder tools
+before `clickstack_sql`. Neither agent called `clickstack_sql`. Both answers match
+`ground_truth.json`.
+
+### "Why did 5xx spike?"
+
+| # | Tool | Arguments | Finding |
+|---|------|-----------|---------|
+| 1 | `clickstack_list_sources` | — | candidate sources `app_logs`, `otel_traces` (linked) and `nginx_access` |
+| 2 | `clickstack_describe_source` | otel_traces, app_logs, nginx_access | `status`, `duration_ms` typed; `endpoint`, `method`, `version` in LogAttributes |
+| 3 | `clickstack_timeseries` | app_logs, day, 15m, by ServiceName, count where `status>=500` / `status>0` | only api-gateway serves HTTP; 87/563 at 20:00 and 28/597 at 20:15, against a baseline of 0–8 |
+| 4 | `clickstack_timeseries` | app_logs, 19:50–20:40, 1m, api-gateway | 5xx in every minute from 20:00 to 20:19, then 0 |
+| 5 | `clickstack_table` | app_logs, 20:00–20:20, by method+endpoint | all 115 5xx are on 3 endpoints; other endpoints have 0 |
+| 6 | `clickstack_table` | same, `status>=500`, by status, tenant_id, version | 82×500, 19×503, 14×502; all 3 tenants; **every error is version 2026.12.2** |
+| 7 | `clickstack_event_patterns` | app_logs, `bodyExpression` message, errors only | only access-line templates (`GET /v1/employees/{id} 500`); no exception text |
+| 8 | `clickstack_service_health` | otel_traces, 20:00–20:20 vs the previous 20 min | error rate 16.2% vs 0.08%; new error groups first seen 20:00:22; p95 flat |
+| 9 | `clickstack_trace_waterfall` | first error trace | HTTP 500 in 54 ms; its `SELECT hr.employees` child succeeded |
+| 10 | `clickstack_event_deltas` | error spans vs ok spans, same window | no client, IP or tenant explains it |
+| 11 | `clickstack_table` | traces, before/spike/after × DB span | `SELECT hr.employees`: 0 errors and normal latency in every phase |
+| 12 | `clickstack_table` | app_logs, 10m × service × version | api-gateway runs only 2026.12.2 from 20:00 to 20:20 and 2026.12.1 before and after |
+| 13 | `clickstack_table` | app_logs, day, by version, min/max Timestamp | 2026.12.2 first seen 20:00:00.191, last seen 20:19:59.530 |
+
+**Answer:**
+- **Service and window:** api-gateway, 2026-12-14 20:00–20:20 UTC.
+- **Endpoints:** `GET /v1/employees`, `GET /v1/employees/{id}` and `PATCH /v1/employees/{id}`.
+- **Size:** 115 errors out of 372 requests on those endpoints.
+- **Cause:** a deploy of **2026.12.2** (up from 2026.12.1), rolled back after 20 minutes. The version window matches the error window to the second.
+- **Ruled out:** the database (DB spans are clean, and the errors return fast) and any single tenant or client.
+
+Ground truth matches on all five points: service api-gateway, versions 2026.12.1 → 2026.12.2, window 20:00–20:20, the 3 endpoints, and 115/372.
+
+### "Why is GET /v1/payroll/runs slow?"
+
+| # | Tool | Arguments | Finding |
+|---|------|-----------|---------|
+| 1 | `clickstack_list_sources` / `clickstack_describe_source` | otel_traces | Duration in ns; SpanKind and SpanAttributes |
+| 2 | `clickstack_table` | otel_traces, day, by service, span, kind; count and p95 | `GET /v1/payroll/runs` (Server) has a single child, `SELECT hr.payroll_runs` (Client) |
+| 3 | `clickstack_timeseries` | endpoint server spans, day, 30m; p50/p95/max | p95 3.1–4.8 s in the 21:30 and 22:00 buckets, against roughly 0.5–1.5 s the rest of the day |
+| 4 | `clickstack_timeseries` | 21:15–22:45, 1m | slow from 21:31 to 22:13; back to about 100 ms from 22:15 |
+| 5 | `clickstack_search` ×2 | window edges | no traffic from 21:04 to 21:31; first slow request 21:31:37, last 22:13:35, next fast one 22:15:04 |
+| 6 | `clickstack_table` | api-gateway spans, during vs outside (per-item `where`) | endpoint p95 3.5 s vs 1.1 s; SELECT p95 3.0 s vs 0.6 s; other endpoints flat |
+| 7 | `clickstack_trace_top_time_consuming_ops` | slow parents (>1 s) in the window, then baseline | `SELECT hr.payroll_runs` is 100% of child time; p50 1.5 s vs 194 ms |
+| 8 | `clickstack_trace_waterfall` | 7.6 s trace, with logs | the SELECT takes 6.8 s of 7.6 s (90%) on pg-primary.internal.example |
+| 9 | `clickstack_table` | sum of durations, during vs outside | the SELECT's share of request time is 90% during the window vs 51% outside; non-DB time is flat |
+| 10 | `clickstack_event_deltas` | window vs baseline spans | no version, tenant or status shift, so not a deploy |
+| 11 | `clickstack_emerging_signals` | app_logs, window vs 18:00–21:31 | no new log patterns |
+
+**Answer:**
+- **Window:** 21:31–22:13 UTC. The onset could be anywhere in the traffic gap that started at 21:04.
+- **Size:** p95 about 3.3× normal. Requests still returned 200.
+- **Scope:** no other endpoint was affected.
+- **Where the time goes:** the `SELECT hr.payroll_runs` Postgres child span, which slowed about 5× and made up about 90% of request time.
+- **Not the cause:** a deploy or a single tenant.
+
+Ground truth: endpoint `GET /v1/payroll/runs`, window 21:30–22:15, slowness injected in the db span. All three match. The agent counted 82 slow requests from trace spans; the logs show 115. The difference is expected because the traces cover only a subset of requests.
+
+---
+
 ## Extending this skill
 
 - **A new hot field:** add a MATERIALIZED column (`schema/custom_table.sql` patterns). It

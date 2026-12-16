@@ -344,6 +344,29 @@ Tell the user:
 9. If the Step 4 source was registered, open the HyperDX Search tab and confirm
    syslog entries appear there too. If deferred, that's expected to be empty — not a bug.
 
+## Step 9 — Pattern discovery (first look at the data)
+
+Once rows are flowing and the Step 4 source is registered, give the user a first look at what
+is in the table, using the ClickStack MCP builder tools (not `clickstack_sql`):
+
+1. Get the source id: `clickstack_list_sources` → the `syslog_ssh` source.
+2. `clickstack_event_patterns` on that source: `topN: 5`, `startTime` = now − 1h, `endTime` = now.
+   Leave `bodyExpression` unset: syslog `Body` is the free-text message, which is what
+   Drain clusters well (e.g. `Failed password for <*> from <*> port <*> ssh2`). Add
+   `where: "SeverityNumber >= 17"`, `whereLanguage: "sql"` for an errors-only view.
+3. Only if the table holds more than 24h of data (`SELECT min(Timestamp) FROM logs.syslog` is
+   older than now − 24h), also run `clickstack_emerging_signals` with the last hour as the current
+   window (`currentStartTime` = now − 1h, `currentEndTime` = now) and the 24h before it as the
+   baseline (`baselineStartTime` = now − 25h, `baselineEndTime` = now − 1h). With less history the
+   baseline is mostly empty, so every pattern looks "new"; skip the call.
+   Use the same `where` filter as step 2, if any.
+4. Report the 5 patterns (template, estimated count, share) and any emerging or disappeared
+   patterns. Empty emerging/disappeared lists are a valid answer ("nothing new"). To show the raw
+   rows behind a pattern, call `clickstack_search` with the same source and time range,
+   `where` = the pattern's `whereSnippet`, `whereLanguage: "sql"`.
+
+Counts are estimates from a sample; use `clickstack_table` when the user needs exact numbers.
+
 ---
 
 ## Fallback behaviour
