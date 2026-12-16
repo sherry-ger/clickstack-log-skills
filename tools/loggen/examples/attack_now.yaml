@@ -1,0 +1,28 @@
+# Live-fire for the clickstack-security alerts (task J8): baseline traffic ending now and
+# the account takeover finishing a few minutes ago, so the rules detect it on their next
+# refresh and the detection alerts fire.
+#
+# Load only what the rules read, so no other alert can trip (nginx 5xx/latency, syslog):
+#   python -m tools.loggen --config tools/loggen/examples/attack_now.yaml --out out/attack
+#   python -m tools.loggen.load --run out/attack --targets auth_events,app_logs
+#   python -m tools.loggen.cleanup --run out/attack     # full: also deletes the detections
+#
+# The chain's phases are fixed (stuffing → +20 s success → 1 min → 10 min reads → +30 s
+# export) and the scenario needs 5 min after the export, so with 2-minute stuffing the
+# shortest offset is ~19 min: stuffing ≈ now−20..now−18, export ≈ now−6.
+# 24h window: sensitive_action_after_new_ip_login needs the admin's earlier logins
+# (from the home IP) as its baseline.
+extends: baseline.yaml
+duration: 24h
+
+scenarios:
+  - name: account_takeover_exfil
+    offset: 20m
+    attacker_ip: 203.0.113.200
+    tenant: tnt_harborlane
+    stuffing_minutes: 2
+    attempts: 400
+    usernames: 150
+    exfil_requests: 80
+    crawler: {ip: 192.0.2.200, requests: 2400}
+    nat: {ip: 198.51.100.200, tenant: tnt_brightpath, logins: 80, failures: 24}

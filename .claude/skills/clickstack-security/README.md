@@ -92,6 +92,11 @@ tie, only the attacker fires.
 - deletes the run's detections only on a full cleanup. After a partial `--targets` cleanup,
   leftover evidence would be re-detected with a new Timestamp and re-fire alerts.
 
+**Alerts.** One inline HyperDX alert per rule (`mcp/alerts.json`): the count of that rule's
+rows > 0 in a 5-minute window. Detections are written once, at their first-detection time, so
+each alert fires for one window per new hit and resolves by itself. Live-fire with
+`tools/loggen/examples/attack_now.yaml`.
+
 ## Known limits
 
 - **Cold-start accounts:** rule 2 doesn't flag a login by a user with no baseline.

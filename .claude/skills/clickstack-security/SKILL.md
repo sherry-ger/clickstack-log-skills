@@ -17,7 +17,8 @@ description: >
 
 Detections and hunting in SQL over the `logs.*` tables the ingestion skills create. The rules
 hold their own logic, run inside ClickHouse every 5 minutes, and write hits to
-`logs.detections`. HyperDX searches that table, pivots from it to traces and alerts on it (J8).
+`logs.detections`. HyperDX searches that table, pivots from it to traces and alerts on it (Step 8, one inline
+alert per rule).
 
 **Status (2026-12-15, J7): live-validated against a loggen account-takeover run (seed 47).**
 - `ioc_hunt.sql` for the attacker IP returns per-source counts and first/last-seen timestamps
@@ -141,6 +142,25 @@ Typical flow:
 3. Run the timeline for the user it compromised.
 4. Open the export's `trace_id` in HyperDX.
 
+## Step 8 — Alerts on detections
+
+Take each entry of `mcp/alerts.json`, replace `<detectionsSourceId>` (Step 6) and `<webhookId>`
+(`clickstack_get_webhook`), strip the `_` keys, and pass it to `clickstack_save_alert`. That
+gives one inline alert per rule: count of the rule's rows > 0 in 5 minutes. The logic stays
+in the rule SQL; the alert only counts new rows.
+
+Because `Timestamp` is the first-detection time and each key is written once, an alert fires in
+exactly one 5-minute window per new detection and resolves at the next evaluation. Latency
+from evidence landing to ALERT is at most 10 minutes (one rule refresh plus one alert window).
+
+To live-fire both alerts, load only the tables the rules read:
+
+```bash
+python -m tools.loggen --config tools/loggen/examples/attack_now.yaml --out out/attack
+python -m tools.loggen.load --run out/attack --targets auth_events,app_logs
+python -m tools.loggen.cleanup --run out/attack        # full cleanup also deletes the detections
+```
+
 ---
 
 ## Fallback behaviour
@@ -167,4 +187,5 @@ Typical flow:
 | `queries/ioc_hunt.sql` | Index summary + raw drill-down |
 | `queries/entity_timeline.sql` | Ordered events for one entity across tables |
 | `mcp/detections_source.json` | HyperDX log source for detections |
+| `mcp/alerts.json` | One inline alert per rule (count > 0, 5 min) |
 | `test/validate.sql` | Post-install checks (admin) |

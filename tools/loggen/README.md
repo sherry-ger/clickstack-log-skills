@@ -127,6 +127,12 @@ CLICKHOUSE_HOST=... CLICKHOUSE_ADMIN_PASSWORD=... .venv/bin/python -m tools.logg
 before `--end` (default 24 h window ending 12:00 UTC: attack 06:00, deploy 08:00, slow
 09:30). `python -m tools.loggen.scenarios <config>` prints the timeline.
 
+Two now-ending configs exist for live alert tests. Each is loaded with `--targets`, so only
+the alert under test can fire:
+- `spike_now.yaml` (J6): a deploy spike → the Service Overview 5xx alert; `--targets app_logs,traces`.
+- `attack_now.yaml` (J8): the account takeover ending ~6 min before now → both detection
+  alerts; `--targets auth_events,app_logs`.
+
 | Scenario | What is planted |
 |---|---|
 | `deploy_spike` | api-gateway runs `version` for `duration`, then rolls back. Targeted endpoints return 5xx at `error_rate` during that time. |

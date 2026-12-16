@@ -1,0 +1,52 @@
+{
+  "_note": "One inline HyperDX alert per detection rule (SKILL.md Step 8). Replace <detectionsSourceId> (Step 6) and <webhookId> (clickstack_get_webhook), strip the _ keys, then pass each entry to clickstack_save_alert. The logic stays in the rule SQL; the alert only counts new rows.",
+  "_alert_timing_note": "logs.detections.Timestamp is the first-detection time, and each rule appends a key once, so an alert fires in exactly one 5-minute window per new detection, then resolves on its own at the next evaluation (no new rows). Worst-case latency from evidence landing to ALERT: one rule refresh (≤ 5 min) + one alert window (≤ 5 min).",
+  "alerts": [
+    {
+      "_key": "credential_stuffing",
+      "_verified": "J8 2026-12-15: see prompt_plan.md J8 for the fire/resolve timeline.",
+      "source": "inline",
+      "name": "Security: credential stuffing detected",
+      "displayName": "Security — credential_stuffing",
+      "tags": ["security", "detections"],
+      "interval": "5m",
+      "threshold": 0,
+      "thresholdType": "above_exclusive",
+      "numConsecutiveWindows": 1,
+      "channels": [{"type": "webhook", "webhookId": "<webhookId>"}],
+      "message": "{{value}} new credential_stuffing detection(s) in the last 5 minutes: one source IP failed many logins across many usernames. Search the 'detections' source for LogAttributes.rule_id:\"credential_stuffing\" to get the IP, then run clickstack-security queries/ioc_hunt.sql on it.",
+      "note": "Rule: .claude/skills/clickstack-security/rules/credential_stuffing.sql (thresholds and tuning in its header).",
+      "chartConfig": {
+        "displayType": "number",
+        "name": "credential_stuffing detections",
+        "sourceId": "<detectionsSourceId>",
+        "select": [
+          {"aggFn": "count", "alias": "Detections", "where": "rule_id = 'credential_stuffing'", "whereLanguage": "sql"}
+        ]
+      }
+    },
+    {
+      "_key": "sensitive_action_after_new_ip_login",
+      "_verified": "J8 2026-12-15: see prompt_plan.md J8 for the fire/resolve timeline.",
+      "source": "inline",
+      "name": "Security: sensitive action after new-IP login",
+      "displayName": "Security — sensitive_action_after_new_ip_login",
+      "tags": ["security", "detections"],
+      "interval": "5m",
+      "threshold": 0,
+      "thresholdType": "above_exclusive",
+      "numConsecutiveWindows": 1,
+      "channels": [{"type": "webhook", "webhookId": "<webhookId>"}],
+      "message": "{{value}} new sensitive_action_after_new_ip_login detection(s) in the last 5 minutes: a user logged in from a new IP and ran an export within the hour. Search the 'detections' source for LogAttributes.rule_id:\"sensitive_action_after_new_ip_login\"; the row's trace opens the export, and queries/entity_timeline.sql on the user shows the full chain.",
+      "note": "Rule: .claude/skills/clickstack-security/rules/sensitive_action_after_new_ip_login.sql (thresholds and tuning in its header).",
+      "chartConfig": {
+        "displayType": "number",
+        "name": "sensitive_action_after_new_ip_login detections",
+        "sourceId": "<detectionsSourceId>",
+        "select": [
+          {"aggFn": "count", "alias": "Detections", "where": "rule_id = 'sensitive_action_after_new_ip_login'", "whereLanguage": "sql"}
+        ]
+      }
+    }
+  ]
+}
