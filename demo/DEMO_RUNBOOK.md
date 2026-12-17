@@ -17,6 +17,20 @@ RFC 5737 and 10.0.0.0/8 addresses).
 **C** = when content starts. **S** = when storyline A starts (C + 3 min). Fix **S** in UTC
 before the call, because every command below is relative to it.
 
+## The day before: onboarding show and tell
+
+In terminal **tab A**, run the ingest once and leave the session open for the call:
+
+```
+/clickstack-json-generic table app_logs_onboard, sample .claude/skills/clickstack-json-generic/examples/app_logs.sample.ndjson
+```
+
+Accept the proposed mappings. Answer yes to the Service Overview (6b) and both alerts, and pick
+Vector for the collector. Never use `app_logs` (the demo table) or `json_generic` (exists,
+empty). The new table stays empty, so its dashboard is empty and its alerts stay OK. On stage,
+scroll the transcript, then switch to the populated `app_logs` dashboard. Use **tab B** (a fresh
+`claude`) for the storyline prompts.
+
 ## Pre-demo timeline
 
 Run from the repo root in zsh. Set S once:
@@ -31,7 +45,7 @@ echo "load at $(at -25M), alert check at $(at -15M), data/spike end $END"
 | When | Step | Done when |
 |---|---|---|
 | S−60 | **Keep the Mac awake:** `caffeinate -dis -t 7200 &`. The 2026-12-16 dry run lost 35 min when the laptop slept mid-prep. | |
-| S−60 | **Pre-flight.** `/mcp` in Claude Code shows `clickstack` and `mcp-clickhouse` connected. Ask Claude: *"list the ClickStack sources"*. The service wakes if it was idle. | 14 sources, including `app_logs` and `App Logs (scale, 250M)` |
+| S−60 | **Pre-flight.** In tabs A and B, `/mcp` shows `clickstack` and `mcp-clickhouse` connected. Ask Claude: *"list the ClickStack sources"*. The service wakes if it was idle. | 14 sources, including `app_logs` and `App Logs (scale, 250M)` |
 | S−60 | **Alerts baseline.** Open the Alerts tab. | Every project alert is `OK`. The only ones in ALERT belong to other projects (`6a83ab20…`, `6a87599e…`, `6a87599f…`, `6a8759a3…`) |
 | S−60 | **Pause the second detection rule** so the demo shows one detection. Ask Claude: *"Use mcp-clickhouse to run `SYSTEM STOP VIEW logs.rule_sensitive_action_after_new_ip_login`, then show me system.view_refreshes for logs."* (The ClickStack MCP can't disable an alert; pausing the rule silences both its detections and its alert.) | `rule_sensitive_action_after_new_ip_login` status `Disabled`; `rule_credential_stuffing` `Scheduled` |
 | S−27 | **Generate the data** (first block below). It's silent for ~2 s. Don't press any key until the prompt returns. | It prints `run … → out/demo_incident {…}` |
@@ -77,7 +91,9 @@ echo "load at $(at -25M), alert check at $(at -15M), data/spike end $END"
    Check that the source dropdown says **"App Logs (scale, 250M)"** (in the rehearsal it had
    reverted to app_logs and the lookup found nothing). Set the time range to
    **Nov 29 00:00 – Dec 16 00:00 UTC**; the table holds no recent data.
-6. **Terminal:** Claude Code in this repo.
+6. **Service Pulse app:** https://hyperdx.clickhouse.cloud/apps/6b246a032595842301050828 (last 1h)
+7. **Service Overview app:** https://hyperdx.clickhouse.cloud/apps/6b24699a225d2ee32097ef14 (backup, if asked for a plainer view)
+8. **Terminal tab A:** the onboarding session from the day before. **Tab B:** Claude Code for the storyline prompts.
 
 ## Context segment (3 min, C+0)
 
@@ -87,6 +103,9 @@ Show your pre-run ingest (show and tell), then tabs 2 → 1 → 3. Talking point
 - **The dashboard:** req/s, error rate, p50/p95/p99 and 5xx % by endpoint, top tenants,
   slowest requests (a row opens its trace), job queue and failures. Service and Tenant filters
   at the top narrow every tile.
+- **The eye candy:** open the Service Pulse app (tab 6): "same table, built as a ClickStack App."
+  The heat map shows the three employees endpoints turning red at the yellow deploy marker
+  while bank_accounts stays dark. Don't explain it yet; storyline A does.
 - **One table per log type** (nginx, apache, syslog, app JSON, auth) on ClickStack's
   canonical otel_logs schema. Typed columns are pulled out of the JSON, and every source is
   searchable in HyperDX.
