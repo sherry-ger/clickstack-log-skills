@@ -235,7 +235,7 @@ path; combine method + route with `concat(...)` when both exist). Then build it 
 
 1. Replace the tokens listed in its `_tokens` (`<logSourceId>`, `<connectionId>`,
    `__STATUS__`, `__DURATION__`, `__ENDPOINT__`, …).
-2. Drop tiles whose `_requires` names a group the source lacks: `tenant` (a tenant column) and
+2. Drop tiles and filters whose `_requires` names a group the source lacks: `tenant` (a tenant column) and
    `jobs` (job type, state with `started`/`failed`, and a queue-wait number).
 3. `<traceSourceId>`: a trace source whose TraceId matches this source's. If there is none, drop
    the Slowest-requests `onClick` (the table still shows TraceId). If there is one, also set this
@@ -243,7 +243,8 @@ path; combine method + route with `concat(...)` when both exist). Then build it 
    (a full replace: resend the described config), so HyperDX can pivot log ↔ trace.
 4. Strip every `_`-prefixed key, name it "Service Overview — <table>", `clickstack_save_dashboard`.
 
-Verify: `clickstack_query_tiles` → every tile `ok`. Every tile counts only rows with
+Verify: `clickstack_query_tiles` → every tile `ok`. The Service and Tenant filters broadcast to
+every tile (the SQL tiles take them through `$__filters`). Every tile counts only rows with
 `status > 0`, so non-request lines in the same table (e.g. job lines) don't dilute the rates.
 
 ---

@@ -1,8 +1,10 @@
-# Storyline B: scale and cost (10 min)
+# Storyline B: scale and cost (5 min slot)
 
 **What it proves:** ClickHouse answers questions over 250M log lines in seconds on one
 8-vCPU service, finds a single request in about a second, and the storage cost is stated
 honestly, with the formula and the levers.
+
+**Short on time:** do step 1, skip steps 2–4 (Claude), and give talking points 1, 4 and 6.
 
 **Prep:** none beyond the runbook. The data is already loaded: `logs.app_logs_scale`, 250M
 rows, Nov 29–Dec 15 (17 days), 107.75 GiB. It's registered in HyperDX as **"App Logs (scale,
@@ -16,7 +18,7 @@ dry run. Don't quote anything else.
 
 | # | Min | You do or type | Expected tool path | Expected answer | Say | Fallback |
 |---|---|---|---|---|---|---|
-| 1 | 1.5 | Tab 4, scale source, **Nov 29 00:00 – Dec 16 00:00 UTC**. Search `request_id:"req_c4d8bacdd44f03dd"` | — | 1 row, Dec 12 12:00:00, tnt_0033, GET /v1/employees 200. ~1 s | "250 million log lines, 17 days, one service with 8 vCPUs. One request ID, found in about a second. It read 0.1% of the table, thanks to a bloom filter on request_id that costs 1.8 bytes per row." | Slow: use step 3's lookup result instead |
+| 1 | 1.5 | Tab 5. Check the source dropdown says **"App Logs (scale, 250M)"** (in the rehearsal it was app_logs and found nothing). **Nov 29 00:00 – Dec 16 00:00 UTC**. Search `request_id:"req_c4d8bacdd44f03dd"` | — | 1 row, Dec 12 12:00:00, tnt_0033, GET /v1/employees 200. ~1 s | "250 million log lines, 17 days, one service with 8 vCPUs. One request ID, found in about a second. It read 0.1% of the table, thanks to a bloom filter on request_id that costs 1.8 bytes per row." | Slow: use step 3's lookup result instead |
 | 2 | 0.5 | Terminal, fresh session. Type the prompt below, verbatim | — | — | "Now the same data through Claude, in plain English." | — |
 | 3 | 1 | Watch Claude work | `list_sources` → `describe_source` → `table` count + count_distinct user_id, tenant_id over 17 days (**6 s**, 250M rows) → `table` p95 by tenant × endpoint on Dec 15, having ≥200 (**2.3 s**, 14.2M rows) → `search` request_id (**1.3 s**, 242,600 rows read). About 30 s of Claude time | — | "Every one of those is a live query on the full table. No pre-aggregation, no rollup tables." | Stalls more than 2 min: Esc, then `demo/fallbacks/scale_answer.md` |
 | 4 | 2 | Read the answer | — | **250,000,000 lines, 750,000 users, 1,999 tenants. The slowest pairs are almost all `/v1/payroll/reports/export` (p95 ~800–960 ms) across many tenants: an endpoint problem, not a tenant one. The request is found in ~1.3 s** | "7,619 tenant × endpoint pairs qualified out of about 18,000 in one day, computed in a single GROUP BY. High cardinality isn't a cost problem here: no per-facet pricing, no index to pre-declare." | — |

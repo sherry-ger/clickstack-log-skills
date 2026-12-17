@@ -44,7 +44,7 @@
           "webhookId": "6a4d9cf46aea0c59da03fcb2"
         }
       ],
-      "message": "More than 5% of requests in logs.<table> returned 5xx in the last 5 minutes ({{value}}%). Open the Service Overview dashboard: 'Latency by endpoint' shows which endpoints fail; 'Slowest requests' links to traces.",
+      "message": "More than 5% of requests in logs.<table> returned 5xx in the last 5 minutes ({{value}}%). Open the Service Overview dashboard: 'Latency & 5xx by endpoint' lists the failing endpoints first; 'Slowest requests' links to traces.",
       "chartConfig": {
         "displayType": "number",
         "name": "<table> 5xx error rate %",

@@ -1,4 +1,4 @@
-# Storyline A: incident investigation (15 min)
+# Storyline A: incident investigation (12 min)
 
 **What it proves:** an engineer types one plain-English question, and Claude finds the cause of a
 live production incident from the logs in about a minute, with the evidence. No SQL, no
@@ -27,9 +27,9 @@ version 2026.12.2 at S−25, after which ~30% of requests to the employee endpoi
 | 2 | 0.5 | Terminal, fresh Claude Code session. Type the prompt below, verbatim | — | — | "One question, in plain English. Note the last sentence; I'll come back to it." | — |
 | 3 | 1.5 | Watch Claude work | `list_sources` → `describe_source` app_logs → `timeseries` 5xx by hour, then by 2 min → `table` endpoint × version → `event_patterns` on errors → `event_deltas` 5xx vs OK (tenant, IP) → `table` version first-seen → `table` otel_traces error spans. Dry runs: 9–10 calls, 50–60 s | — | Narrate each call: "It finds the log source, learns the schema, sees when the errors start, then splits them by endpoint and version." | Stalls more than 3 min or drifts: Esc, and show `demo/fallbacks/incident_answer.md` |
 | 4 | 2 | Read the answer aloud | — | **Release 2026.12.2 at ~S−25 broke `/v1/employees` and `/v1/employees/{id}` (~30% 5xx); 2026.12.1 had 0%; not a tenant or IP; roll back** | "Version, endpoints, start time to the minute, what it isn't, and what to do. That's the incident write-up." | Answer is wrong or vague: the fallback file, then step 5 by hand |
-| 5 | 4 | **Verify it yourself in HyperDX** (tab 3, app_logs search, last 1h): `status:>=500`, then add `LogAttributes.version` and `LogAttributes.endpoint` as columns. Click one row, then **Trace** | — | Every 5xx row is 2026.12.2 on an employees endpoint. The trace shows the `SELECT hr.employees` DB span OK and the request failing after it | "Don't trust the AI, check it. Same data, same table, two clicks. The DB call succeeded and the gateway failed afterwards, so this is application code, not Postgres." | Search slow: Service Overview → "Latency by endpoint" tile |
-| 6 | 3 | *(optional)* Follow-up prompt below | `event_deltas` or `table` by `client_ip` / `tenant_id` on 5xx | No single IP or tenant: errors spread across 3 tenants and many IPs, in proportion to traffic | For the security people: "Same question a SOC asks first: is this an attack? The logs say no, it's our own deploy." | Skip if behind time |
-| 7 | 1.5 | Close | — | — | "**Logs are the complete record.** Traces are sampled, so error *rates* come from logs; that's what the last sentence of the prompt was for. With unsampled logs in ClickHouse, the answer is exact: 30.8%, not an estimate." | — |
+| 5 | 3.5 | **Verify it yourself in HyperDX.** Tab 2, Service Overview: the **"Latency & 5xx by endpoint"** tile (sorted by 5xx %). Then tab 3, app_logs search, last 1h: `status:>=500` with `LogAttributes.version` as a column. Click one row, then **Trace** | — | Tile: GET /v1/employees ~32%, GET /v1/employees/{id} ~30%, PATCH ~22% (low traffic), everything else ~0%, **including `/v1/employees/{id}/bank_accounts`**. Search: every 5xx row is 2026.12.2. Trace: the `SELECT hr.employees` DB span is OK and the request fails after it | "Don't trust the AI, check it. Same numbers on the dashboard. bank_accounts shares the URL prefix and is clean, so it's specific handlers, not the whole path. The DB call succeeded and the gateway failed afterwards, so this is application code, not Postgres." | Search slow: the tile alone is enough |
+| 6 | 1 | Close | — | — | "**Logs are the complete record.** Traces are sampled, so error *rates* come from logs; that's what the last sentence of the prompt was for. With unsampled logs in ClickHouse, the answer is exact: 30.8%, not an estimate." | — |
+| 7 | 0.5 | Bridge to the attack story (no prompt) | — | — | For the security people: "First question a SOC asks: is this an attack? Errors are spread across every tenant and client, so no, it's our own deploy. But there *was* an attack in these logs today. Let's look at it." | — |
 
 **Prompt (step 2), verbatim:**
 
@@ -37,7 +37,7 @@ version 2026.12.2 at S−25, after which ~30% of requests to the employee endpoi
 Our API's 5xx error-rate alert just fired. What's going on? Find the root cause and show me the evidence. Use the API logs for counts and error rates — our traces are sampled.
 ```
 
-**Follow-up (step 6), verbatim:**
+**Optional follow-up, only if someone asks "is it an attack?" before step 7:**
 
 ```
 Could this be an attack — one client IP or tenant hammering those endpoints? Check the logs.

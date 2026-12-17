@@ -546,20 +546,26 @@ A plain MV only sees the inserted block, so windowed and sequence rules need ref
 
 Rescoped on 2026-12-16 for a Friday 2026-12-18 call. The call is 60 min, of which 30 min is
 content, for a logging audience with security people present.
-- **Contents:** `DEMO_RUNBOOK.md` (agenda, T-minus pre-demo timeline, reset) and two
-  storyline files. No code.
-- **Agenda:**
+- **Contents:** `DEMO_RUNBOOK.md` (agenda, T-minus pre-demo timeline, reset) and three
+  storyline files. No code beyond the combined loggen config.
+- **Agenda** (updated 2026-12-17 to add the attack story):
 
   | Minutes | Segment |
   |---|---|
-  | 3 | Context |
-  | 15 | Incident investigation (J9 path, live on `spike_now` data) |
-  | 10 | Scale and cost (live on the 250M-row `logs.app_logs_scale`, registered as a HyperDX source with no alerts, plus SCALE_NOTE sizing) |
+  | 3 | Context, including a Service Overview tour (the json-generic ingest was run beforehand, as show and tell) |
+  | 12 | Incident investigation (J9 path, live on `demo_incident` data) |
+  | 8 | Attack story: one detection (credential_stuffing), the IOC hunt, the attack timeline, trace pivot |
+  | 5 | Scale and cost (live on the 250M-row `logs.app_logs_scale`, plus SCALE_NOTE sizing) |
   | 2 | Buffer |
 
+- **One dataset:** `demo_incident.yaml` holds the deploy spike (still running during the demo)
+  and the account takeover (finished before it). The credential_stuffing alert fires before
+  the call; the demo shows its history entry. The second detection
+  (`sensitive_action_after_new_ip_login`) stays in the skill but is paused for the demo
+  (`SYSTEM STOP VIEW`), so only one rule and one alert are in play.
 - **Each step** lists the verbatim prompt, the expected MCP tool path and answer, talking points
   and a fallback.
-- **Deferred:** live onboarding, the security hunt storyline, and a full 60-min session.
+- **Deferred:** live onboarding and a full 60-min session.
 
 ### J.7 Out of scope
 

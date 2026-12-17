@@ -15,6 +15,11 @@
   "_verified": "2026-12-15 on logs.app_logs (app_logs source + otel_traces trace source), loggen deploy_spike ending at now-2m: query_tiles 12/12 ok with data; slowest-request trace_id resolved by clickstack_trace_waterfall with the slow db span.",
   "name": "Service Overview",
   "tags": ["json-generic", "service-overview"],
+  "_filters_note": "Broadcast filters: every builder tile and every SQL tile with $__filters narrows when one is picked. Drop the Tenant filter when the source lacks the 'tenant' group.",
+  "filters": [
+    {"type": "QUERY_EXPRESSION", "name": "Service", "expression": "ServiceName", "sourceId": "<logSourceId>", "whereLanguage": "sql"},
+    {"_requires": ["tenant"], "type": "QUERY_EXPRESSION", "name": "Tenant", "expression": "__TENANT__", "sourceId": "<logSourceId>", "whereLanguage": "sql"}
+  ],
   "tiles": [
     {
       "name": "Requests",
@@ -80,7 +85,7 @@
       }
     },
     {
-      "name": "Latency by endpoint (ms)",
+      "name": "Latency & 5xx by endpoint",
       "x": 0, "y": 8, "w": 14, "h": 7,
       "config": {
         "displayType": "table", "sourceId": "<logSourceId>",
@@ -92,8 +97,10 @@
           {"aggFn": "quantile", "level": "0.99", "valueExpression": "__DURATION__", "alias": "p99", "where": "__STATUS__ > 0", "whereLanguage": "sql"},
           {"aggFn": "count", "alias": "5xx", "where": "__STATUS__ >= 500", "whereLanguage": "sql"}
         ],
+        "_formulas_note": "E / A = 5xx / Requests (select order). Sorting by it puts the failing endpoints on top; a healthy endpoint sharing the URL prefix shows 0%.",
+        "formulas": [{"expression": "E / A * 100", "alias": "5xx %"}],
         "having": "Requests > 0",
-        "orderBy": "p95 DESC",
+        "orderBy": "\"5xx %\" DESC",
         "groupByColumnsOnLeft": true,
         "numberFormat": {"output": "number", "mantissa": 1}
       }

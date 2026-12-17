@@ -1,17 +1,28 @@
-# Live-demo incident (task J11): 26h of history and a deploy spike that is still running
-# while the demo happens. Pass --end = storyline start + 30 min. Data in the future is
-# fine: HyperDX and the alert only look at windows up to "now", so rows "arrive" as the
-# clock reaches them.
+# Live demo (tasks J11b, J11f): 26h of history, a deploy spike that is still running while
+# the demo happens, and an account takeover that finished before the demo started. Pass
+# --end = storyline start (S) + 30 min. Replay with load.py --follow so future rows arrive
+# as the clock reaches them.
 #
 # Why not spike_now.yaml: its data stops at load time, so only one 5-min alert window holds
 # the spike and the alert can resolve before the presenter gets to it. It also has 1h of
 # history, so service_health has no "vs yesterday" baseline and emerging_signals has no 24h.
 #
-# Spike: end-55m .. end, so with --end = S+30m it runs S-25m .. S+30m (S = storyline start).
-# Load only app_logs + traces, so the nginx alerts can't trip:
+# Timeline, with --end = S+30m:
+#   deploy_spike            end-55m .. end      → S-25 .. S+30 (5xx alert stays in ALERT)
+#   account_takeover_exfil  starts end-60m      → stuffing S-30..S-28, admin success S-28,
+#                           read burst S-27..S-17, export ≈ S-16
+# The stuffing rows are already in the past when the replay starts at S-25, so the next
+# refresh of rule_credential_stuffing (every 5 min) detects it and the credential_stuffing
+# alert fires around S-20. That alert counts NEW detections per 5-min window, so it returns
+# to OK one window later: in the demo, show its ALERT entry in the history plus the Slack
+# message, not a live ALERT state.
+#
+# Load app_logs + traces + auth_events, never nginx: the deploy spike would trip the nginx
+# 5xx alert. Disable the sensitive_action_after_new_ip_login alert before loading (the
+# attack also matches it; the demo shows one detection only).
 #   python -m tools.loggen --config tools/loggen/examples/demo_incident.yaml --end <S+30m> --out out/demo_incident
-#   python -m tools.loggen.load    --run out/demo_incident --targets app_logs,traces
-#   python -m tools.loggen.cleanup --run out/demo_incident --targets app_logs,traces
+#   python -m tools.loggen.load    --run out/demo_incident --targets app_logs,traces,auth_events --follow
+#   python -m tools.loggen.cleanup --run out/demo_incident     # full: also deletes the detections
 extends: baseline.yaml
 duration: 26h
 
@@ -22,3 +33,15 @@ scenarios:
     version: "2026.12.2"
     error_rate: 0.3
     endpoints: ["GET /v1/employees", "GET /v1/employees/{id}", "PATCH /v1/employees/{id}"]
+
+  # Same parameters as attack_now.yaml (validated in J8): attacker, decoys, tenant.
+  - name: account_takeover_exfil
+    offset: 60m
+    attacker_ip: 203.0.113.200
+    tenant: tnt_harborlane
+    stuffing_minutes: 2
+    attempts: 400
+    usernames: 150
+    exfil_requests: 80
+    crawler: {ip: 192.0.2.200, requests: 2400}
+    nat: {ip: 198.51.100.200, tenant: tnt_brightpath, logins: 80, failures: 24}

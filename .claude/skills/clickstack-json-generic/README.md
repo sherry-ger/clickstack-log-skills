@@ -204,7 +204,7 @@ from `mcp/service_overview.json`. Every tile counts only rows with `status > 0`.
 |------|---------|
 | Requests, Avg req/s, Error rate % (5xx), p95 latency | KPIs |
 | Requests/s, Error rate % over time | Trends (req/s is count ÷ bucket seconds) |
-| Latency by endpoint (p50/p95/p99, 5xx), p95 by endpoint over time | Which endpoint is slow or failing |
+| Latency & 5xx by endpoint (p50/p95/p99, 5xx count and 5xx %, worst first), p95 by endpoint over time | Which endpoint is slow or failing |
 | Top tenants | Requests, 5xx and p95 per tenant (needs a tenant column) |
 | Slowest requests | Top 25 by duration with TraceId; a row click opens the trace |
 | Queue wait p95 by job type, Job failures by type | Background jobs (needs job type/state/wait fields) |
