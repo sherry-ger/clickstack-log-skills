@@ -19,17 +19,28 @@ before the call, because every command below is relative to it.
 
 ## The day before: onboarding show and tell
 
-In terminal **tab A**, run the ingest once and leave the session open for the call:
+"Your app" is already logging: `tools.loggen.tail` (started 2026-12-17, detached) writes
+`out/onboard/live/api.ndjson` and `jobs.ndjson`, 16:00Z history plus new lines in real time until
+2026-12-18 22:00Z. Check it with `pgrep -f tools.loggen.tail`; if it's gone, restart it with
+`nohup .venv/bin/python -m tools.loggen.tail --run out/onboard --streams api,jobs --to out/onboard/live > out/onboard/tail.log 2>&1 &`.
+
+If you dry-ran this before (and dropped `logs.app_logs_onboard`), first stop that Vector and
+`rm -rf out/app_logs_onboard`: a leftover `ship/data` checkpoint makes Vector resume near the
+end of the files and skip the 16:00Z history.
+
+In a fresh terminal (**tab A**) run the ingest once and leave the session open for the call:
 
 ```
-/clickstack-json-generic table app_logs_onboard, sample .claude/skills/clickstack-json-generic/examples/app_logs.sample.ndjson
+/clickstack-json-generic table app_logs_onboard, my logs are out/onboard/live/api.ndjson and out/onboard/live/jobs.ndjson
 ```
 
-Accept the proposed mappings. Answer yes to the Service Overview (6b) and both alerts, and pick
-Vector for the collector. Never use `app_logs` (the demo table) or `json_generic` (exists,
-empty). The new table stays empty, so its dashboard is empty and its alerts stay OK. On stage,
-scroll the transcript, then switch to the populated `app_logs` dashboard. Use **tab B** (a fresh
-`claude`) for the storyline prompts.
+Accept the proposed mappings and the job fields. Say yes to the Service Overview (6b) and both
+alerts, pick Vector, and **yes to "start the collector now" (8b)**. The run ends with rows
+landed, a populated dashboard and the first log patterns. Vector keeps tailing overnight, so the
+onboard dashboard is live on the call. Never use `app_logs` (the demo table) or `json_generic`.
+Use **tab B** (a fresh `claude`) for the storyline prompts.
+
+The laptop sleeping overnight is fine: the appender and Vector catch up on wake.
 
 ## Pre-demo timeline
 
@@ -45,7 +56,7 @@ echo "load at $(at -25M), alert check at $(at -15M), data/spike end $END"
 | When | Step | Done when |
 |---|---|---|
 | S−60 | **Keep the Mac awake:** `caffeinate -dis -t 7200 &`. The 2026-12-16 dry run lost 35 min when the laptop slept mid-prep. | |
-| S−60 | **Pre-flight.** In tabs A and B, `/mcp` shows `clickstack` and `mcp-clickhouse` connected. Ask Claude: *"list the ClickStack sources"*. The service wakes if it was idle. | 14 sources, including `app_logs` and `App Logs (scale, 250M)` |
+| S−60 | **Pre-flight.** In tabs A and B, `/mcp` shows `clickstack` and `mcp-clickhouse` connected. Ask Claude: *"list the ClickStack sources"*. The service wakes if it was idle. | 15 sources, including `app_logs`, `app_logs_onboard` and `App Logs (scale, 250M)` |
 | S−60 | **Alerts baseline.** Open the Alerts tab. | Every project alert is `OK`. The only ones in ALERT belong to other projects (`6a83ab20…`, `6a87599e…`, `6a87599f…`, `6a8759a3…`) |
 | S−60 | **Pause the second detection rule** so the demo shows one detection. Ask Claude: *"Use mcp-clickhouse to run `SYSTEM STOP VIEW logs.rule_sensitive_action_after_new_ip_login`, then show me system.view_refreshes for logs."* (The ClickStack MCP can't disable an alert; pausing the rule silences both its detections and its alert.) | `rule_sensitive_action_after_new_ip_login` status `Disabled`; `rule_credential_stuffing` `Scheduled` |
 | S−27 | **Generate the data** (first block below). It's silent for ~2 s. Don't press any key until the prompt returns. | It prints `run … → out/demo_incident {…}` |
@@ -97,9 +108,12 @@ echo "load at $(at -25M), alert check at $(at -15M), data/spike end $END"
 
 ## Context segment (3 min, C+0)
 
-Show your pre-run ingest (show and tell), then tabs 2 → 1 → 3. Talking points:
-- **The ingest:** the json-generic skill read a sample line, proposed the field mappings and
-  typed columns, and created the table, rollups, collector config, dashboard and alert.
+Show your pre-run ingest (show and tell): scroll tab A, open its onboard Service Overview link
+(live since last night), then tabs 2 → 1 → 3. Talking points:
+- **The ingest, one step:** "here are my log files." The json-generic skill read them, proposed
+  the field mappings and typed columns, created the table, rollups, dashboard and alert, wrote
+  the collector config, started it, and showed the first log patterns. Same session, no YAML
+  hand-written.
 - **The dashboard:** req/s, error rate, p50/p95/p99 and 5xx % by endpoint, top tenants,
   slowest requests (a row opens its trace), job queue and failures. Service and Tenant filters
   at the top narrow every tile.
@@ -119,6 +133,8 @@ First stop the replay with Ctrl-C in its tab, or wait for it to exit at S+30. Th
 
 ```zsh
 .venv/bin/python -m tools.loggen.cleanup --run out/demo_incident     # full: rows AND detections
+python3 common/scripts/ship_local.py stop --work out/app_logs_onboard/ship   # onboarding Vector
+pkill -f tools.loggen.tail                                           # onboarding appender
 ```
 
 Then restart the paused rule. Ask Claude: *"Use mcp-clickhouse to run `SYSTEM START VIEW

@@ -9,7 +9,9 @@ description: >
   LogAttributes map holds the flattened JSON, with the hints as typed
   MATERIALIZED columns, plus rollup MVs (and an IP-hunting rollup when a client
   IP exists), a customized ingestion config (Vector/Fluent Bit/Fluentd), a
-  starter "JSON Generic Overview" dashboard, and an optional error-rate alert.
+  starter "JSON Generic Overview" dashboard, and an optional error-rate alert,
+  then optionally starts the Vector config on local log files so the dashboard
+  fills in the same session.
   Trigger phrases: "ingest json logs", "set up generic json logging",
   "clickstack json-generic", "parse ndjson into clickhouse", "structured json
   log ingestion", "unknown schema json logs", "generic log ingestion"
@@ -87,6 +89,8 @@ to check for:
   `{"log": "...", "stream": "stdout", "time": "..."}` and the `log` field's
   value is ITSELF a JSON string, tell the user this is Docker/Kubernetes
   double-encoding and use the envelope variant instead of the default config.
+
+Remember any file paths the user gives: Step 8b ships those same files.
 
 **Then ask which table this source lands in.** Default `json_generic`. Prefer one
 table per source (e.g. API logs → `app_logs`, SSO/auth events → `auth_events`):
@@ -297,9 +301,40 @@ table is not offered (`spec.md` §2).
 **JSON-type variant:** in every agent, set LogAttributes to the parsed object instead of the
 flattened one (Vector: `.LogAttributes = parsed` in step 7).
 
+### Step 8b — Ship it now (Vector, logs on this machine)
+
+Don't end on an empty dashboard. If the user pointed at a log file in Step 2, or has one on this
+machine, offer: "Want me to start the collector now so the dashboard fills?" If yes:
+
+1. Write the Step 8 config to `out/<table>/<table>.vector.yaml`.
+2. Start it (detached; it keeps tailing until stopped; prints nothing secret):
+   ```
+   python3 common/scripts/ship_local.py start --config out/<table>/<table>.vector.yaml \
+       --input <file> [--input <file2>] --work out/<table>/ship
+   ```
+   It moves data_dir, the include path and dead letters under `--work`, and uses the
+   insert-only ingest user from `.env` (the secrets file is deleted once Vector is healthy).
+   If `out/<table>/ship` exists from a table that was since dropped, delete it first: its read
+   checkpoints would make Vector skip the history.
+3. Poll with `run_query` every ~10 s, up to 2 min:
+   `SELECT count(), max(Timestamp) FROM logs.<table>`. Done when the count is non-zero and stops
+   jumping. If it stays 0, read `out/<table>/ship/vector.log` and the dead-letter file there; a
+   dead-lettered line means the Step 3 mapping doesn't fit the real lines.
+4. Report rows loaded, the time range, any dead-lettered lines, and the dashboard URL(s) from
+   Step 6/6b with a time range covering the data. Then go straight to Step 10 (patterns).
+5. Tell the user it's still running, and the stop command:
+   `python3 common/scripts/ship_local.py stop --work out/<table>/ship`.
+
+No local logs (evaluation)? The repo's synthetic generator writes API + job NDJSON in this
+shape: `python -m tools.loggen --config tools/loggen/examples/baseline.yaml --duration 2h --out
+out/<table>/sample`, then ship `out/<table>/sample/api.ndjson` and `jobs.ndjson`.
+`python -m tools.loggen.tail` keeps such files growing in real time (see its header).
+
+Production hosts follow Step 9 instead.
+
 ---
 
-## Step 9 — Provide deployment instructions
+## Step 9 — Provide deployment instructions (production hosts)
 
 1. Place the customized ingestion config on the log-producing host.
 2. Set required environment variables.
@@ -366,3 +401,4 @@ SKILL.md for the exact pattern; identical here.
 | `mcp/service_overview.json` | Service Overview template (request logs: req/s, error rate, p50/95/99 by endpoint, tenants, slowest requests → trace, jobs) | Yes (J6: 12/12 tiles on app_logs) |
 | `mcp/alerts.json` | Severity error-rate alert (tile) + 5xx error-rate alert (inline, with Service Overview) | Yes (D3 and J6, both confirmed firing) |
 | `test/validate.sql` | Generic tile queries + worked `LogAttributes['key']` examples | Yes (K5) |
+| `common/scripts/ship_local.py` | Step 8b: start/stop the generated Vector config on local files | Yes (J11i: 29.8k rows, live tail, 3/3 malformed dead-lettered) |
