@@ -9,7 +9,7 @@ honestly, with the formula and the levers.
 **Prep:** none beyond the runbook. The data is already loaded: `logs.app_logs_scale`, 250M
 rows, Nov 29–Dec 15 (17 days), 107.75 GiB. It's registered in HyperDX as **"App Logs (scale,
 250M)"** (`6b22e429863447399ef00f45`) with a query guard (`max_memory_usage` 10 GB) and no
-alerts. Optional: run step 1's search once at S−10 to warm the cache.
+alerts. Optional: run step 1's search once before the call (runbook: Friday 9:45) to warm the cache.
 
 **Numbers source:** every figure below comes from `tools/scale/SCALE_NOTE.md` or the 2026-12-16
 dry run. Don't quote anything else.

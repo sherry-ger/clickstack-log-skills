@@ -44,35 +44,48 @@ The laptop sleeping overnight is fine: the appender and Vector catch up on wake.
 
 ## Pre-demo timeline
 
+**Friday 2026-12-18:** the call is at 11:00 PT with ~10 min of intro, so content starts at 11:10
+and **S = 11:13 PT (19:13Z)**. A pre-call sync runs from 10:00, so all prep happens 9:30–9:50 and
+nothing is needed during the sync. If the intro length changes, set S = content start + 3 min
+**before generating**. Once the replay runs, S is fixed.
+
 Run from the repo root in zsh. Set S once:
 
 ```zsh
-S=2026-12-18T18:13:00Z          # storyline A start, UTC
+S=2026-12-18T19:13:00Z          # storyline A start, UTC (11:13 PT)
 at() { date -u -j -f "%Y-%m-%dT%H:%M:%SZ" -v"$1" "$S" +%Y-%m-%dT%H:%M:%SZ; }
 END=$(at +30M)                  # data, and the spike, run until S+30 min
-echo "load at $(at -25M), alert check at $(at -15M), data/spike end $END"
+echo "attack streams in at $(at -30M), alert check at $(at -15M), data/spike end $END"
 ```
 
-| When | Step | Done when |
-|---|---|---|
-| S−60 | **Keep the Mac awake:** `caffeinate -dis -t 7200 &`. The 2026-12-16 dry run lost 35 min when the laptop slept mid-prep. | |
-| S−60 | **Pre-flight.** In tabs A and B, `/mcp` shows `clickstack` and `mcp-clickhouse` connected. Ask Claude: *"list the ClickStack sources"*. The service wakes if it was idle. | 15 sources, including `app_logs`, `app_logs_onboard` and `App Logs (scale, 250M)` |
-| S−60 | **Alerts baseline.** Open the Alerts tab. | Every project alert is `OK`. The only ones in ALERT belong to other projects (`6a83ab20…`, `6a87599e…`, `6a87599f…`, `6a8759a3…`) |
-| S−60 | **Pause the second detection rule** so the demo shows one detection. Ask Claude: *"Use mcp-clickhouse to run `SYSTEM STOP VIEW logs.rule_sensitive_action_after_new_ip_login`, then show me system.view_refreshes for logs."* (The ClickStack MCP can't disable an alert; pausing the rule silences both its detections and its alert.) | `rule_sensitive_action_after_new_ip_login` status `Disabled`; `rule_credential_stuffing` `Scheduled` |
-| S−27 | **Generate the data** (first block below). It's silent for ~2 s. Don't press any key until the prompt returns. | It prints `run … → out/demo_incident {…}` |
-| S−25 | **Start the replay** (second block below) in its own terminal tab and leave it running. Past rows, including the whole attack, load in ~15 s. Later rows stream in as their time comes, until S+30. | It prints `follow: N lines to feed until <S+30>`, then a progress line every minute |
-| S−15 | **Confirm both alerts.** Alerts tab: *"Service Overview — app_logs 5xx error rate"* (`6b21b7ac…`) is in ALERT. *"Security — credential_stuffing"* (`6b21eb6c…`) fired around S−20 and has a Slack message (it returns to OK one tick later, as designed). | 5xx `ALERT`; credential_stuffing has an ALERT entry in its history |
-| S−10 | **Warm the scale table.** In the scale tab, search for any `request_id` once. | Results come back in ~1 s |
-| S−5 | **Open the tabs** (below). Terminal font large; clear the Claude Code session (`/clear`). | |
+Generate and replay can start any time before S−30: the data is dated relative to S, so an early
+replay streams the attack and the spike in live at the same moments. Starting early also leaves
+time to regenerate if the replay dies (don't reload after S−15).
+
+| Friday (PT) | Rel. to S | Step | Done when |
+|---|---|---|---|
+| 9:30 | S−103 | **Keep the Mac awake:** `caffeinate -dis -t 10800 &` (3 h, covers to 12:30). The 2026-12-16 dry run lost 35 min when the laptop slept mid-prep. | |
+| 9:30 | | **Onboarding still live:** `pgrep -f tools.loggen.tail` and `pgrep -f "ship/vector.yaml"` each print a PID (restart commands under "The day before"). | Two PIDs |
+| 9:30 | | **Pre-flight.** In tabs A and B, `/mcp` shows `clickstack` and `mcp-clickhouse` connected. Ask Claude: *"list the ClickStack sources"*. The service wakes if it was idle. | 15 sources, including `app_logs`, `app_logs_onboard` and `App Logs (scale, 250M)` |
+| 9:30 | | **Alerts baseline.** Open the Alerts tab. | Every project alert is `OK`. The only ones in ALERT belong to other projects (`6a83ab20…`, `6a87599e…`, `6a87599f…`, `6a8759a3…`) |
+| 9:30 | | **Pause the second detection rule** so the demo shows one detection. Ask Claude: *"Use mcp-clickhouse to run `SYSTEM STOP VIEW logs.rule_sensitive_action_after_new_ip_login`, then show me system.view_refreshes for logs."* (The ClickStack MCP can't disable an alert; pausing the rule silences both its detections and its alert.) | `rule_sensitive_action_after_new_ip_login` status `Disabled`; `rule_credential_stuffing` `Scheduled` |
+| 9:40 | ≤ S−30 | **Set S, then generate the data** (first block below). It's silent for ~2 s. Don't press any key until the prompt returns. | It prints `run … → out/demo_incident {…}` |
+| 9:40 | ≤ S−30 | **Start the replay** (second block below) in its own terminal tab and leave it running. Rows dated up to now load in ~15 s; the rest, including the attack (from S−30) and the spike, stream in as their time comes, until S+30. | It prints `follow: N lines to feed until 2026-12-18T19:43:00Z`, then a progress line every minute |
+| 9:45 | | **Warm the scale table.** In the scale tab, search for any `request_id` once. | Results come back in ~1 s |
+| 9:45 | | **Open the tabs** (below). Terminal font large. | |
+| 10:00 | | Pre-call sync. Leave the laptop alone. | |
+| after sync, by 10:58 | S−15 | **Confirm both alerts.** Alerts tab: *"Service Overview — app_logs 5xx error rate"* (`6b21b7ac…`) is in ALERT. *"Security — credential_stuffing"* (`6b21eb6c…`) fired around S−20 (~10:53) and has a Slack message (it returns to OK one tick later, as designed). Re-run both `pgrep`s; the replay tab is still printing progress. | 5xx `ALERT`; credential_stuffing has an ALERT entry in its history |
+| 10:58 | | Clear the storyline Claude session in tab B (`/clear`). Optionally repeat the scale search so its cache is fresh. | |
+| 11:00 / 11:10 / 11:13 | S | Call starts / content (Context) / storyline A | |
 
 ```zsh
-# 1. Generate (S−27): silent for ~2 s
+# 1. Generate (Friday 9:40, ≤ S−30): silent for ~2 s
 .venv/bin/python -m tools.loggen --config tools/loggen/examples/demo_incident.yaml \
     --end "$END" --out out/demo_incident
 ```
 
 ```zsh
-# 2. Replay (S−25), in its own tab: wait for the `follow:` line
+# 2. Replay (right after), in its own tab: wait for the `follow:` line
 .venv/bin/python -m tools.loggen.load --run out/demo_incident --targets app_logs,traces,auth_events --follow
 ```
 
