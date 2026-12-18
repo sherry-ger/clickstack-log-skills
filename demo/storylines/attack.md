@@ -74,4 +74,4 @@ the MCP response limit on stage. Claude recovers, but with an error first.
 ## Reset
 
 The full cleanup in `DEMO_RUNBOOK.md` → Reset deletes the run's rows *and* its detections.
-Then restart the paused rule: `SYSTEM START VIEW logs.rule_sensitive_action_after_new_ip_login`.
+Then restart the paused rule: `SYSTEM START REPLICATED VIEW logs.rule_sensitive_action_after_new_ip_login`, then `SYSTEM START VIEW` on it (see the runbook Reset).

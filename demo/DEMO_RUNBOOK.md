@@ -68,7 +68,7 @@ time to regenerate if the replay dies (don't reload after S−15).
 | 9:30 | | **Onboarding still live:** `pgrep -f tools.loggen.tail` and `pgrep -f "ship/vector.yaml"` each print a PID (restart commands under "The day before"). | Two PIDs |
 | 9:30 | | **Pre-flight.** In tabs A and B, `/mcp` shows `clickstack` and `mcp-clickhouse` connected. Ask Claude: *"list the ClickStack sources"*. The service wakes if it was idle. | 15 sources, including `app_logs`, `app_logs_onboard` and `App Logs (scale, 250M)` |
 | 9:30 | | **Alerts baseline.** Open the Alerts tab. | Every project alert is `OK`. The only ones in ALERT belong to other projects (`6a83ab20…`, `6a87599e…`, `6a87599f…`, `6a8759a3…`) |
-| 9:30 | | **Pause the second detection rule** so the demo shows one detection. Ask Claude: *"Use mcp-clickhouse to run `SYSTEM STOP VIEW logs.rule_sensitive_action_after_new_ip_login`, then show me system.view_refreshes for logs."* (The ClickStack MCP can't disable an alert; pausing the rule silences both its detections and its alert.) | `rule_sensitive_action_after_new_ip_login` status `Disabled`; `rule_credential_stuffing` `Scheduled` |
+| 9:30 | | **Pause the second detection rule** so the demo shows one detection. Ask Claude: *"Use mcp-clickhouse to run `SYSTEM STOP REPLICATED VIEW logs.rule_sensitive_action_after_new_ip_login`, then show me system.view_refreshes for logs."* (The ClickStack MCP can't disable an alert; pausing the rule silences both its detections and its alert. Use REPLICATED: on ClickHouse Cloud a plain `STOP VIEW` pauses only the replica that ran it.) | `rule_sensitive_action_after_new_ip_login` status `Disabled`; `rule_credential_stuffing` `Scheduled` |
 | 9:40 | ≤ S−30 | **Set S, then generate the data** (first block below). It's silent for ~2 s. Don't press any key until the prompt returns. | It prints `run … → out/demo_incident {…}` |
 | 9:40 | ≤ S−30 | **Start the replay** (second block below) in its own terminal tab and leave it running. Rows dated up to now load in ~15 s; the rest, including the attack (from S−30) and the spike, stream in as their time comes, until S+30. | It prints `follow: N lines to feed until 2026-12-18T19:43:00Z`, then a progress line every minute |
 | 9:45 | | **Warm the scale table.** In the scale tab, search for any `request_id` once. | Results come back in ~1 s |
@@ -150,8 +150,9 @@ python3 common/scripts/ship_local.py stop --work out/app_logs_onboard/ship   # o
 pkill -f tools.loggen.tail                                           # onboarding appender
 ```
 
-Then restart the paused rule. Ask Claude: *"Use mcp-clickhouse to run `SYSTEM START VIEW
-logs.rule_sensitive_action_after_new_ip_login`."*
+Then restart the paused rule. Ask Claude: *"Use mcp-clickhouse to run `SYSTEM START REPLICATED VIEW
+logs.rule_sensitive_action_after_new_ip_login` and then `SYSTEM START VIEW` on the same view."* Both are
+needed if a plain `STOP VIEW` was ever run too: each stop only clears with its own start (2026-12-18).
 
 | Check | Expected |
 |---|---|
@@ -162,7 +163,7 @@ logs.rule_sensitive_action_after_new_ip_login`."*
 
 If cleanup is skipped, the replay stops at S+30 and the alert resolves by itself on the next
 tick after that. The rows stay in the tables until the 30-day TTL. **Don't skip the
-`SYSTEM START VIEW`:** a paused rule stays paused.
+`SYSTEM START … VIEW`:** a paused rule stays paused.
 
 **The scale table is kept** until it's explicitly dropped: 250M rows, 107.75 GiB, TTL 90 days
 (the first partitions drop around 2027-02-27). To remove it:
